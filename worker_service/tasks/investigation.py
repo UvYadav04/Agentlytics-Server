@@ -61,7 +61,7 @@ _investigation_outcomes = _meter.create_counter(
     "investigation.outcomes", description="Investigations finished, keyed by route and outcome",
 )
 
-RECENT_TURNS_LIMIT = 5
+RECENT_TURNS_LIMIT = 25
 FILE_LIST_LIMIT = 30
 
 QUESTION_TIMEOUT_SECONDS = 300
@@ -410,11 +410,60 @@ def _merge_capped(existing: list, new_items: list, cap: int) -> list:
     return merged[-cap:]
 
 
+def _build_turn_artifacts(
+    result, chart_ids: list, report_id: str | None, csv_file_ids: list, dashboard_ids: list,
+) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    chart_paths = getattr(result, "chart_paths", None) or []
+    for idx, cid in enumerate(chart_ids or []):
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        title = ""
+        if idx < len(chart_paths) and isinstance(chart_paths[idx], dict):
+            title = chart_paths[idx].get("title") or ""
+        items.append({"id": cid, "kind": "chart", "title": title})
+
+    if report_id and report_id not in seen:
+        seen.add(report_id)
+        items.append({"id": report_id, "kind": "report", "title": ""})
+
+    for csv_id in csv_file_ids or []:
+        if csv_id and csv_id not in seen:
+            seen.add(csv_id)
+            items.append({"id": csv_id, "kind": "csv", "title": ""})
+
+    dash_specs = [
+        a for a in (getattr(result, "artifacts", None) or [])
+        if isinstance(a, dict) and a.get("type") == "live_dashboard"
+    ]
+    for idx, did in enumerate(dashboard_ids or []):
+        if not did or did in seen:
+            continue
+        seen.add(did)
+        title = ""
+        if idx < len(dash_specs):
+            spec = dash_specs[idx].get("spec") or {}
+            title = spec.get("title") or ""
+        items.append({"id": did, "kind": "dashboard", "title": title})
+
+    for art in getattr(result, "artifacts", None) or []:
+        if isinstance(art, dict) and art.get("type") == "table":
+            ref = art.get("ref")
+            if ref and ref not in seen:
+                seen.add(ref)
+                items.append({"id": ref, "kind": "table", "title": ""})
+
+    return items
+
+
 async def update_chat_memory(
     ctx, chat_id: str, user_id: str, query: str, response: str,
     files_used: list, files_created: list, requested_at: str | None = None,
     message_id: str | None = None, supersedes: str | None = None,
-    agent: str | None = None,
+    agent: str | None = None, created_artifacts: list[dict] | None = None,
 ) -> None:
     picked_up_at = log_job_picked_up(
         logger, ctx, "update_chat_memory", requested_at=requested_at, chat_id=chat_id,
@@ -436,10 +485,36 @@ async def update_chat_memory(
                 log_job_finished(logger, "update_chat_memory", picked_up_at, chat_id=chat_id)
                 return
 
+        artifacts_input = list(created_artifacts or [])
+        if not artifacts_input and files_created:
+            artifacts_input = [{"id": str(ref), "kind": "artifact", "title": ""} for ref in files_created if ref]
+
+        turn_summary, artifact_summaries, new_preferences = await analyze_turn(
+            query, response, created_artifacts=artifacts_input,
+        )
+
+        summarized_artifacts: list[dict] = []
+        for art in artifacts_input:
+            aid = str(art.get("id") or "")
+            if not aid:
+                continue
+            desc = artifact_summaries.get(aid) or art.get("title") or art.get("kind") or "artifact"
+            summarized_artifacts.append({
+                "id": aid,
+                "kind": art.get("kind") or "artifact",
+                "title": art.get("title") or "",
+                "summary": desc,
+            })
+
         existing_turns = doc.get("recent_turns", [])
         if supersedes:
             existing_turns = _without_turn({"recent_turns": existing_turns}, supersedes, query)["recent_turns"]
-        new_turn = {"query": query, "response": response}
+        new_turn = {
+            "query": query,
+            "summary": turn_summary,
+            "files_used": list(files_used or []),
+            "artifacts_created": summarized_artifacts,
+        }
         if message_id:
             new_turn["message_id"] = message_id
         if agent:
@@ -447,18 +522,29 @@ async def update_chat_memory(
         combined_turns = existing_turns + [new_turn]
         overflow_turns = combined_turns[:-RECENT_TURNS_LIMIT] if len(combined_turns) > RECENT_TURNS_LIMIT else []
         recent_turns = combined_turns[-RECENT_TURNS_LIMIT:]
+        prev_summary = doc.get("summary", "")
 
-        new_summary, new_preferences = await analyze_turn(
-            doc.get("summary", ""), query, response, turns_to_fold=overflow_turns,
-        )
+        if overflow_turns:
+            overflow_lines = [
+                f"- {t.get('query', '')}: {t.get('summary') or ''}".strip()
+                for t in overflow_turns
+                if t.get("summary")
+            ]
+            if overflow_lines:
+                prev_summary = f"{prev_summary}\n" if prev_summary else ""
+                prev_summary += "\n".join(overflow_lines)
 
         merged_files_used = _merge_capped(doc.get("files_used", []), files_used, FILE_LIST_LIMIT)
-        merged_files_created = _merge_capped(doc.get("files_created", []), files_created, FILE_LIST_LIMIT)
+        merged_files_created = _merge_capped(
+            doc.get("files_created", []),
+            [a["id"] for a in summarized_artifacts] or files_created,
+            FILE_LIST_LIMIT,
+        )
 
         await db[CHATS].update_one(
             {"_id": chat_id},
             {"$set": {
-                "summary": new_summary,
+                "summary": prev_summary,
                 "files_used": merged_files_used,
                 "files_created": merged_files_created,
                 "recent_turns": recent_turns,
@@ -748,7 +834,7 @@ async def _with_retries(coro_fn, *, attempts: int = 3, base_delay: float = 1.0, 
 async def _finalize_investigation_bookkeeping(
     ctx, db, investigation_id: str, chat_id: str, user_id: str, query: str, final_answer: str,
     files_used: list, artifact_refs: list, message_id: str | None = None, supersedes: str | None = None,
-    agent: str | None = None,
+    agent: str | None = None, created_artifacts: list[dict] | None = None,
 ) -> None:
     await _with_retries(
         lambda: db[INVESTIGATIONS].update_one(
@@ -779,6 +865,7 @@ async def _finalize_investigation_bookkeeping(
             chat_id=chat_id, user_id=user_id, query=query, response=final_answer,
             files_used=files_used, files_created=artifact_refs, requested_at=now_iso(),
             message_id=message_id, supersedes=supersedes, agent=agent,
+            created_artifacts=created_artifacts,
         ),
         description=f"chat memory enqueue (investigation {investigation_id})",
     )
@@ -796,12 +883,12 @@ async def _finalize_investigation_bookkeeping(
 def _schedule_finalize(
     ctx, db, investigation_id: str, chat_id: str, user_id: str, query: str, final_answer: str,
     files_used: list, artifact_refs: list, message_id: str | None = None, supersedes: str | None = None,
-    agent: str | None = None,
+    agent: str | None = None, created_artifacts: list[dict] | None = None,
 ) -> None:
     task = asyncio.create_task(
         _finalize_investigation_bookkeeping(
             ctx, db, investigation_id, chat_id, user_id, query, final_answer, files_used, artifact_refs,
-            message_id, supersedes, agent=agent,
+            message_id, supersedes, agent=agent, created_artifacts=created_artifacts,
         )
     )
     _background_tasks.add(task)
@@ -1174,7 +1261,7 @@ async def run_investigation(
                 result = await orchestrator.run(
                     query, workspace_id=workspace_id, constraints=constraints, thread_context=ctx_thread_context,
                     on_event=on_event, cancel_check=cancel_check, ask_user=ask_user,
-                    database_connections=database_connections,
+                    database_connections=database_connections, mentioned_file_ids=mentioned_file_ids,
                 )
                 handling_agent = _resolve_orchestrator_agent(orchestrator)
 
@@ -1372,10 +1459,13 @@ async def run_investigation(
             investigation_id, message.id, len(chart_ids), report_id, len(csv_file_ids),
         )
 
+        created_artifacts = _build_turn_artifacts(
+            result, chart_ids, report_id, csv_file_ids, dashboard_ids,
+        )
         _schedule_finalize(
             ctx, db, investigation_id, chat_id, user_id, query, result.final_answer,
             result.files_used, result.artifact_refs, message.id, retry["retry_of"],
-            agent=handling_agent,
+            agent=handling_agent, created_artifacts=created_artifacts,
         )
     finally:
         log_job_finished(logger, "run_investigation", picked_up_at, investigation_id=investigation_id, chat_id=chat_id)
