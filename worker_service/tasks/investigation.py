@@ -39,6 +39,7 @@ from shared.job_timing import log_job_finished, log_job_picked_up, now_iso
 from shared.models.chart import COLLECTION as CHARTS
 from shared.models.chart import Chart
 from shared.models.chat import COLLECTION as CHATS
+from shared.models.chat import normalize_recent_turns
 from shared.models.dashboard import COLLECTION as DASHBOARDS
 from shared.models.dashboard import ChartAxis, ChartConfig, Dashboard, TimeWindow
 from shared.models.file import COLLECTION as FILES
@@ -339,9 +340,12 @@ async def _set_stage(db, investigation_id: str, stage: str) -> None:
         logger.exception("failed to persist stage=%s for investigation %s", stage, investigation_id)
 
 
-async def _maybe_prune_thread_context(db, chat_id: str, thread_context: dict, query: str, on_event) -> dict:
+async def _maybe_prune_thread_context(
+    db, chat_id: str, thread_context: dict, query: str, on_event, agent_key: str = "orchestrator",
+) -> dict:
     summary = thread_context.get("summary", "")
-    recent_turns = thread_context.get("recent_turns", [])
+    turns_map = normalize_recent_turns(thread_context.get("recent_turns"))
+    recent_turns = turns_map.get(agent_key, [])
     if not should_prune(summary, recent_turns, query):
         return thread_context
 
@@ -350,10 +354,11 @@ async def _maybe_prune_thread_context(db, chat_id: str, thread_context: dict, qu
         "message": "Compressing conversation history to stay within limits...",
     })
     new_summary, kept_turns = await compress_context(summary, recent_turns)
+    updated_map = {**turns_map, agent_key: kept_turns}
     await db[CHATS].update_one(
-        {"_id": chat_id}, {"$set": {"summary": new_summary, "recent_turns": kept_turns}},
+        {"_id": chat_id}, {"$set": {"summary": new_summary, "recent_turns": updated_map}},
     )
-    return {**thread_context, "summary": new_summary, "recent_turns": kept_turns}
+    return {**thread_context, "summary": new_summary, "recent_turns": updated_map}
 
 
 async def _thread_context(db, chat_id: str) -> dict:
@@ -362,7 +367,7 @@ async def _thread_context(db, chat_id: str) -> dict:
     ) or {}
     return {
         "summary": doc.get("summary", ""),
-        "recent_turns": doc.get("recent_turns", []),
+        "recent_turns": normalize_recent_turns(doc.get("recent_turns")),
         "files_used": doc.get("files_used", []),
         "files_created": doc.get("files_created", []),
     }
@@ -371,11 +376,12 @@ async def _thread_context(db, chat_id: str) -> dict:
 def _without_turn(thread_context: dict, message_id: str | None, query: str) -> dict:
     if not message_id:
         return thread_context
-    turns = list(thread_context.get("recent_turns", []))
-    kept = [t for t in turns if t.get("message_id") != message_id]
-    if len(kept) == len(turns) and kept and not kept[-1].get("message_id") and kept[-1].get("query") == query:
+    turns_map = normalize_recent_turns(thread_context.get("recent_turns"))
+    orch_turns = list(turns_map.get("orchestrator", []))
+    kept = [t for t in orch_turns if t.get("message_id") != message_id]
+    if len(kept) == len(orch_turns) and kept and not kept[-1].get("message_id") and kept[-1].get("query") == query:
         kept = kept[:-1]
-    return {**thread_context, "recent_turns": kept}
+    return {**thread_context, "recent_turns": {**turns_map, "orchestrator": kept}}
 
 
 async def _retry_context(db, investigation_id: str) -> dict:
@@ -506,9 +512,11 @@ async def update_chat_memory(
                 "summary": desc,
             })
 
-        existing_turns = doc.get("recent_turns", [])
+        raw_recent = doc.get("recent_turns")
+        turns_map = normalize_recent_turns(raw_recent)
+        existing_turns = turns_map.get("orchestrator", [])
         if supersedes:
-            existing_turns = _without_turn({"recent_turns": existing_turns}, supersedes, query)["recent_turns"]
+            existing_turns = _without_turn({"recent_turns": turns_map}, supersedes, query)["recent_turns"]["orchestrator"]
         new_turn = {
             "query": query,
             "summary": turn_summary,
@@ -541,15 +549,17 @@ async def update_chat_memory(
             FILE_LIST_LIMIT,
         )
 
-        await db[CHATS].update_one(
-            {"_id": chat_id},
-            {"$set": {
-                "summary": prev_summary,
-                "files_used": merged_files_used,
-                "files_created": merged_files_created,
-                "recent_turns": recent_turns,
-            }},
-        )
+        update_set = {
+            "summary": prev_summary,
+            "files_used": merged_files_used,
+            "files_created": merged_files_created,
+        }
+        if isinstance(raw_recent, dict):
+            update_set["recent_turns.orchestrator"] = recent_turns
+        else:
+            update_set["recent_turns"] = {**turns_map, "orchestrator": recent_turns}
+
+        await db[CHATS].update_one({"_id": chat_id}, {"$set": update_set})
 
         if new_preferences:
             memory = LongTermMemory(path=os.path.join(engine_bootstrap.MEMORY_ROOT, f"{user_id}.json"))
@@ -562,6 +572,72 @@ async def update_chat_memory(
         raise Retry(defer=ctx["job_try"] * 5) from exc
 
     log_job_finished(logger, "update_chat_memory", picked_up_at, chat_id=chat_id)
+
+
+async def summarize_agent_turn(
+    ctx,
+    chat_id: str,
+    investigation_id: str,
+    agent_name: str,
+    query: str,
+    response: str,
+    files_used: list | None = None,
+    created_artifacts: list[dict] | None = None,
+    requested_at: str | None = None,
+) -> None:
+    """Event-driven background job: summarize a single agent execution and append to recent_turns.<agent>."""
+    picked_up_at = log_job_picked_up(
+        logger, ctx, "summarize_agent_turn", requested_at=requested_at, chat_id=chat_id,
+    )
+    db = get_db()
+
+    try:
+        artifacts_input = list(created_artifacts or [])
+        turn_summary, artifact_summaries, _ = await analyze_turn(
+            query, response, created_artifacts=artifacts_input,
+        )
+
+        summarized_artifacts: list[dict] = []
+        for art in artifacts_input:
+            aid = str(art.get("id") or "")
+            if not aid:
+                continue
+            desc = artifact_summaries.get(aid) or art.get("summary") or art.get("title") or art.get("kind") or "artifact"
+            summarized_artifacts.append({
+                "id": aid,
+                "kind": art.get("kind") or "artifact",
+                "title": art.get("title") or "",
+                "summary": desc,
+            })
+
+        new_turn = {
+            "query": query,
+            "summary": turn_summary,
+            "files_used": list(files_used or []),
+            "artifacts_created": summarized_artifacts,
+            "investigation_id": investigation_id,
+        }
+
+        doc = await db[CHATS].find_one({"_id": chat_id}, {"recent_turns": 1}) or {}
+        raw_recent = doc.get("recent_turns")
+        if isinstance(raw_recent, dict):
+            await db[CHATS].update_one(
+                {"_id": chat_id},
+                {"$push": {f"recent_turns.{agent_name}": {"$each": [new_turn], "$slice": -RECENT_TURNS_LIMIT}}},
+            )
+        else:
+            turns_map = normalize_recent_turns(raw_recent)
+            agent_list = (turns_map.get(agent_name) or []) + [new_turn]
+            turns_map[agent_name] = agent_list[-RECENT_TURNS_LIMIT:]
+            await db[CHATS].update_one({"_id": chat_id}, {"$set": {"recent_turns": turns_map}})
+    except Exception as exc:
+        logger.exception(
+            "summarize_agent_turn failed for chat %s agent=%s (job_try=%s) - retrying",
+            chat_id, agent_name, ctx.get("job_try"),
+        )
+        raise Retry(defer=ctx["job_try"] * 5) from exc
+
+    log_job_finished(logger, "summarize_agent_turn", picked_up_at, chat_id=chat_id)
 
 
 def _artifact_title(path: str) -> str:
@@ -931,12 +1007,39 @@ def _select_direct_route_files(catalog: FileCatalog, mentioned_file_ids: list, k
     return None
 
 
+def _tabular_findings_artifacts(findings) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for chart in getattr(findings, "charts", None) or []:
+        cid = chart.get("chart_id") or chart.get("location")
+        if cid and cid not in seen:
+            seen.add(cid)
+            items.append({"id": cid, "kind": "chart", "title": chart.get("title") or ""})
+    for bundle in getattr(findings, "dashboard_bundles", None) or []:
+        if isinstance(bundle, dict):
+            bid = bundle.get("manifest_path") or bundle.get("title")
+            if bid and bid not in seen:
+                seen.add(bid)
+                items.append({"id": bid, "kind": "dashboard", "title": bundle.get("title") or "Live dashboard"})
+    chart_locs = {c.get("location") for c in (getattr(findings, "charts", None) or []) if isinstance(c, dict)}
+    meta_map = getattr(findings, "artifact_metadata", None) or {}
+    for ref in getattr(findings, "artifact_refs", None) or []:
+        if ref in chart_locs or ref in seen:
+            continue
+        seen.add(ref)
+        meta = meta_map.get(ref) or {}
+        cols = meta.get("columns") or []
+        title = f"{meta.get('row_count', '?')} rows" + (f" ({', '.join(cols[:6])})" if cols else "")
+        items.append({"id": ref, "kind": "table", "title": title})
+    return items
+
+
 async def _run_tabular_direct(
     catalog: FileCatalog, storage: LocalParquetStore, chat_id: str, sandbox_manager,
     workspace_id: str, query: str, mentioned_file_ids: list, on_event, result_collector: FinalResultCollector,
     thread_context: dict | None = None, chart_capacity_checker=None, cancel_check=None, ask_user=None,
     constraints: dict | None = None, visualization_service=None, table_service=None, file_service=None,
-    dashboard_service=None,
+    dashboard_service=None, on_agent_complete=None,
 ) -> OrchestratorResult | None:
     entries = _select_direct_route_files(catalog, mentioned_file_ids, "tabular")
     if entries is None:
@@ -954,8 +1057,13 @@ async def _run_tabular_direct(
         query, constraints=constraints or {}, on_event=on_event, thread_context=thread_context,
         cancel_check=cancel_check, ask_user=ask_user,
     )
+    files_used = [e.file_id for e in entries]
+    if on_agent_complete is not None:
+        on_agent_complete(
+            "tabular", query, findings.summary, files_used, _tabular_findings_artifacts(findings),
+        )
     result_collector.add_tabular_findings(
-        findings, "invoke_tabular_agent", [e.file_id for e in entries],
+        findings, "invoke_tabular_agent", files_used,
     )
     return OrchestratorResult(
         final_answer=findings.summary, chart_paths=result_collector.chart_paths,
@@ -1139,7 +1247,36 @@ async def run_investigation(
         })
 
     thread_context = await _thread_context(db, chat_id)
-    thread_context = await _maybe_prune_thread_context(db, chat_id, thread_context, query, on_event)
+    thread_context = await _maybe_prune_thread_context(
+        db, chat_id, thread_context, query, on_event, agent_key=direct_route or "orchestrator",
+    )
+
+    def on_agent_complete(
+        agent_name: str,
+        agent_query: str,
+        agent_response: str,
+        files_used: list | None = None,
+        created_artifacts: list[dict] | None = None,
+    ) -> None:
+        async def _enqueue():
+            await _with_retries(
+                lambda: ctx["redis"].enqueue_job(
+                    "summarize_agent_turn",
+                    chat_id=chat_id,
+                    investigation_id=investigation_id,
+                    agent_name=agent_name,
+                    query=agent_query,
+                    response=agent_response,
+                    files_used=list(files_used or []),
+                    created_artifacts=list(created_artifacts or []),
+                    requested_at=now_iso(),
+                ),
+                description=f"agent turn summary enqueue ({agent_name}, investigation {investigation_id})",
+            )
+
+        task = asyncio.create_task(_enqueue())
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
     langfuse = get_langfuse_client()
     langfuse_cm = nullcontext()
@@ -1209,6 +1346,7 @@ async def run_investigation(
                     table_service=table_service,
                     file_service=file_service,
                     dashboard_service=dashboard_service,
+                    on_agent_complete=on_agent_complete,
                 )
                 if result is None:
                     logger.info(
@@ -1262,6 +1400,7 @@ async def run_investigation(
                     query, workspace_id=workspace_id, constraints=constraints, thread_context=ctx_thread_context,
                     on_event=on_event, cancel_check=cancel_check, ask_user=ask_user,
                     database_connections=database_connections, mentioned_file_ids=mentioned_file_ids,
+                    on_agent_complete=on_agent_complete,
                 )
                 handling_agent = _resolve_orchestrator_agent(orchestrator)
 
@@ -1283,9 +1422,12 @@ async def run_investigation(
                 result, handling_agent = await _dispatch(_without_turn(thread_context, retry["retry_of"], query))
             except Exception as exc:
                 error_info = classify_llm_error(exc)
+                active_key = direct_route or "orchestrator"
+                turns_map = normalize_recent_turns(thread_context.get("recent_turns"))
+                active_turns = turns_map.get(active_key, [])
                 safe_to_retry = (
                     error_info.kind == "token_limit"
-                    and len(thread_context.get("recent_turns", [])) > 1
+                    and len(active_turns) > 1
                     and not result_collector.chart_paths
                     and not result_collector.artifacts
                 )
@@ -1296,11 +1438,12 @@ async def run_investigation(
                     })
                     await _set_stage(db, investigation_id, "retrying")
                     new_summary, kept_turns = await compress_context(
-                        thread_context.get("summary", ""), thread_context.get("recent_turns", []),
+                        thread_context.get("summary", ""), active_turns,
                     )
-                    thread_context = {**thread_context, "summary": new_summary, "recent_turns": kept_turns}
+                    updated_map = {**turns_map, active_key: kept_turns}
+                    thread_context = {**thread_context, "summary": new_summary, "recent_turns": updated_map}
                     await db[CHATS].update_one(
-                        {"_id": chat_id}, {"$set": {"summary": new_summary, "recent_turns": kept_turns}},
+                        {"_id": chat_id}, {"$set": {"summary": new_summary, "recent_turns": updated_map}},
                     )
                     await _set_stage(db, investigation_id, "running")
                     result, handling_agent = await _dispatch(_without_turn(thread_context, retry["retry_of"], query))

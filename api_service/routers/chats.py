@@ -572,9 +572,10 @@ async def send_message(chat_id: str, body: SendMessageRequest, user: User = Depe
         monitoring_cm = nullcontext()
 
     with monitoring_cm:
+        orch_turns = (chat.recent_turns or {}).get("orchestrator", [])
         history_lines = [
             f'- "{t.get("query", "").strip().replace(chr(10), " ")[:120]}" [Agent: {t.get("agent", "orchestrator")}]'
-            for t in (chat.recent_turns or [])[-5:]
+            for t in orch_turns[-5:]
         ]
 
         if is_intent_router_enabled():
@@ -804,9 +805,10 @@ async def retry_message(message_id: str, body: RetryMessageRequest, user: User =
     await db[INVESTIGATIONS].insert_one(investigation.to_mongo())
 
     if is_intent_router_enabled():
+        orch_turns = (chat.recent_turns or {}).get("orchestrator", [])
         history_lines = [
             f'- "{t.get("query", "").strip().replace(chr(10), " ")[:120]}" [Agent: {t.get("agent", "orchestrator")}]'
-            for t in (chat.recent_turns or [])[-5:]
+            for t in orch_turns[-5:]
         ]
         route_result = await asyncio.to_thread(
             route_query_intent_fast, question.content, history=history_lines, file_ids=file_ids,
