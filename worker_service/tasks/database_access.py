@@ -5,7 +5,7 @@ from shared.models.base import utcnow
 from shared.models.database_connection import COLLECTION as DATABASE_CONNECTIONS
 from shared.models.database_connection import DatabaseConnection, as_aware
 from shared.secret_box import SecretBoxError, decrypt_secret
-from shared.workspace_cache import get_cached_db_summaries, set_cached_db_summaries
+from shared.workspace_cache import get_cached_db_summaries, invalidate_db_summaries, set_cached_db_summaries
 
 logger = logging.getLogger("worker.database_access")
 
@@ -13,16 +13,21 @@ MAX_OBJECTS_IN_SUMMARY = 60
 MAX_FIELDS_IN_SUMMARY = 50
 
 
+def _object_label(connection: DatabaseConnection, obj: dict) -> str:
+    raw_name = obj["name"]
+    if connection.db_type == "mongodb":
+        return raw_name
+    if obj.get("schema") and obj.get("schema") not in ("public", connection.database):
+        return f"{obj['schema']}.{raw_name}"
+    return raw_name
+
+
 def _object_names(connection: DatabaseConnection) -> list[str]:
-    names = []
-    for obj in connection.db_schema.get("objects", [])[:MAX_OBJECTS_IN_SUMMARY]:
-        if connection.db_type == "mongodb":
-            names.append(obj["name"])
-        elif obj.get("schema") and obj.get("schema") not in ("public", connection.database):
-            names.append(f"{obj['schema']}.{obj['name']}")
-        else:
-            names.append(obj["name"])
-    return names
+    return [
+        _object_label(connection, obj)
+        for obj in connection.db_schema.get("objects", [])[:MAX_OBJECTS_IN_SUMMARY]
+        if obj.get("name")
+    ]
 
 
 def _compact_schema(
@@ -31,16 +36,9 @@ def _compact_schema(
     """Build a compact {table_name: {column_name: type}} mapping for direct agent context."""
     schema: dict[str, dict[str, str]] = {}
     for obj in connection.db_schema.get("objects", [])[:max_objects]:
-        raw_name = obj.get("name")
-        if not raw_name:
+        if not obj.get("name"):
             continue
-        if connection.db_type == "mongodb":
-            table_name = raw_name
-        elif obj.get("schema") and obj.get("schema") not in ("public", connection.database):
-            table_name = f"{obj['schema']}.{raw_name}"
-        else:
-            table_name = raw_name
-
+        table_name = _object_label(connection, obj)
         fields_dict: dict[str, str] = {}
         for f in obj.get("fields", [])[:max_fields]:
             fname = f.get("name")
@@ -49,6 +47,18 @@ def _compact_schema(
                 fields_dict[fname] = ftype
         schema[table_name] = fields_dict
     return schema
+
+
+def _compact_row_counts(connection: DatabaseConnection, max_objects: int = 40) -> dict[str, int]:
+    """Build a {table_name: row_count} mapping from cached DB schema metadata."""
+    counts: dict[str, int] = {}
+    for obj in connection.db_schema.get("objects", [])[:max_objects]:
+        if not obj.get("name"):
+            continue
+        rc = obj.get("row_count")
+        if rc is not None:
+            counts[_object_label(connection, obj)] = int(rc)
+    return counts
 
 
 class WorkspaceDatabaseAccess:
@@ -91,6 +101,7 @@ class WorkspaceDatabaseAccess:
                 "database": connection.database,
                 "objects": _object_names(connection),
                 "schema": _compact_schema(connection),
+                "row_counts": _compact_row_counts(connection),
             }
             summaries.append(summary)
             expires_at = as_aware(connection.expires_at)
@@ -107,6 +118,10 @@ class WorkspaceDatabaseAccess:
         )
         connection = DatabaseConnection.from_mongo(doc)
         if connection is None:
+            try:
+                await invalidate_db_summaries(self.workspace_id)
+            except Exception:
+                pass
             raise LookupError("That database connection doesn't exist in this workspace.")
         if connection.is_expired():
             raise LookupError(
