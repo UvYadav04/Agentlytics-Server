@@ -1075,7 +1075,7 @@ async def _run_tabular_direct(
 async def _run_document_direct(
     catalog: FileCatalog, vector_store, query: str, mentioned_file_ids: list, on_event,
     result_collector: FinalResultCollector, thread_context: dict | None = None, cancel_check=None,
-    ask_user=None, constraints: dict | None = None, file_service=None,
+    ask_user=None, constraints: dict | None = None, file_service=None, on_agent_complete=None,
 ) -> OrchestratorResult | None:
     entries = _select_direct_route_files(catalog, mentioned_file_ids, "document")
     if entries is None:
@@ -1088,8 +1088,16 @@ async def _run_document_direct(
         query, constraints=constraints or {}, on_event=on_event, metadata_brief=metadata_brief,
         thread_context=thread_context, cancel_check=cancel_check, ask_user=ask_user,
     )
+    files_used = [e.file_id for e in entries]
+    if on_agent_complete is not None:
+        doc_artifacts = [
+            {"id": ref, "kind": "table", "title": ""}
+            for ref in (getattr(findings, "artifact_refs", None) or [])
+            if ref
+        ]
+        on_agent_complete("document", query, findings.summary, files_used, doc_artifacts)
     result_collector.add_document_findings(
-        findings, "invoke_document_agent", [e.file_id for e in entries],
+        findings, "invoke_document_agent", files_used,
     )
     return OrchestratorResult(
         final_answer=findings.summary, chart_paths=result_collector.chart_paths,
@@ -1357,7 +1365,7 @@ async def run_investigation(
                 result = await _run_document_direct(
                     catalog, vector_store, query, mentioned_file_ids, on_event, result_collector,
                     ctx_thread_context, cancel_check, ask_user, constraints,
-                    file_service=file_service,
+                    file_service=file_service, on_agent_complete=on_agent_complete,
                 )
                 if result is None:
                     logger.info(
