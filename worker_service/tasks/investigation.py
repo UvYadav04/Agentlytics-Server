@@ -14,6 +14,7 @@ from analyzerEngine.agents.database.agent import DatabaseAgent
 from analyzerEngine.agents.document.agent import DocumentAgent
 from analyzerEngine.agents.orchestrator.agent import InvestigationCancelled, OrchestratorAgent
 from analyzerEngine.agents.tabular.agent import TabularAgent
+from analyzerEngine.agents.thread_context import database_findings_artifacts, format_database_executed
 from analyzerEngine.ingestion.storage.local_store import LocalParquetStore
 from analyzerEngine.llm_provider.errors import classify_llm_error
 from analyzerEngine.sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path
@@ -584,6 +585,7 @@ async def summarize_agent_turn(
     files_used: list | None = None,
     created_artifacts: list[dict] | None = None,
     requested_at: str | None = None,
+    executed: str | None = None,
 ) -> None:
     """Event-driven background job: summarize a single agent execution and append to recent_turns.<agent>."""
     picked_up_at = log_job_picked_up(
@@ -617,6 +619,8 @@ async def summarize_agent_turn(
             "artifacts_created": summarized_artifacts,
             "investigation_id": investigation_id,
         }
+        if executed:
+            new_turn["executed"] = executed
 
         doc = await db[CHATS].find_one({"_id": chat_id}, {"recent_turns": 1}) or {}
         raw_recent = doc.get("recent_turns")
@@ -1111,6 +1115,7 @@ async def _run_database_direct(
     result_collector: FinalResultCollector, thread_context: dict | None = None,
     cancel_check=None, ask_user=None, constraints: dict | None = None,
     visualization_service=None, dashboard_service=None, workspace_id: str = "default",
+    on_agent_complete=None,
 ) -> OrchestratorResult | None:
     if not database_connections:
         return None
@@ -1133,6 +1138,15 @@ async def _run_database_direct(
         query, connection_id=connection_id, constraints=constraints or {}, on_event=on_event,
         thread_context=thread_context, cancel_check=cancel_check, ask_user=ask_user,
     )
+    if on_agent_complete is not None:
+        on_agent_complete(
+            "database",
+            query,
+            findings.summary,
+            [],
+            database_findings_artifacts(findings),
+            executed=format_database_executed(getattr(findings, "query_results", None)),
+        )
     result_collector.add_database_findings(
         findings, "invoke_database_agent", findings.connection_id or connection_id or "direct",
     )
@@ -1265,6 +1279,7 @@ async def run_investigation(
         agent_response: str,
         files_used: list | None = None,
         created_artifacts: list[dict] | None = None,
+        executed: str | None = None,
     ) -> None:
         async def _enqueue():
             await _with_retries(
@@ -1278,6 +1293,7 @@ async def run_investigation(
                     files_used=list(files_used or []),
                     created_artifacts=list(created_artifacts or []),
                     requested_at=now_iso(),
+                    executed=executed,
                 ),
                 description=f"agent turn summary enqueue ({agent_name}, investigation {investigation_id})",
             )
@@ -1379,6 +1395,7 @@ async def run_investigation(
                     visualization_service=visualization_service,
                     dashboard_service=dashboard_service,
                     workspace_id=workspace_id,
+                    on_agent_complete=on_agent_complete,
                 )
                 if result is None:
                     logger.info(
