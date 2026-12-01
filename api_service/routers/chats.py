@@ -37,7 +37,6 @@ from shared.models.report import Report
 from shared.models.user import User
 from shared.query_router import classify as classify_query
 from shared.intent_router import is_enabled as is_intent_router_enabled, route_query_intent_fast
-from shared.dummy_files import ensure_dummy_files
 from shared.chat_title import generate_title
 from shared.chat_summary import generate_chat_summary
 from api_service.light_investigation import schedule_light_response
@@ -579,14 +578,13 @@ async def send_message(chat_id: str, body: SendMessageRequest, user: User = Depe
         ]
 
         if is_intent_router_enabled():
-            route_result, files_doc, connection_doc, prior_message_count, _ = await asyncio.gather(
+            route_result, files_doc, connection_doc, prior_message_count = await asyncio.gather(
                 asyncio.to_thread(route_query_intent_fast, body.content, history=history_lines, file_ids=body.file_ids),
                 db[FILES].find_one({"workspace_id": chat.workspace_id, "status": "ready"}, {"_id": 1}),
                 db[DATABASE_CONNECTIONS].find_one(
                     {"workspace_id": chat.workspace_id, "encrypted_connection_string": {"$ne": None}}, {"_id": 1},
                 ),
                 db[MESSAGES].count_documents({"chat_id": chat_id, "_id": {"$ne": message.id}}),
-                ensure_dummy_files(db, chat.workspace_id),
             )
             has_files = files_doc is not None or connection_doc is not None
             is_first_message = prior_message_count == 0 and chat.title == DEFAULT_CHAT_TITLE
@@ -608,13 +606,12 @@ async def send_message(chat_id: str, body: SendMessageRequest, user: User = Depe
                 (time.perf_counter() - t0) * 1000, chat_id, route_result.error,
             )
         else:
-            files_doc, connection_doc, prior_message_count, _ = await asyncio.gather(
+            files_doc, connection_doc, prior_message_count = await asyncio.gather(
                 db[FILES].find_one({"workspace_id": chat.workspace_id, "status": "ready"}, {"_id": 1}),
                 db[DATABASE_CONNECTIONS].find_one(
                     {"workspace_id": chat.workspace_id, "encrypted_connection_string": {"$ne": None}}, {"_id": 1},
                 ),
                 db[MESSAGES].count_documents({"chat_id": chat_id, "_id": {"$ne": message.id}}),
-                ensure_dummy_files(db, chat.workspace_id),
             )
             has_files = files_doc is not None or connection_doc is not None
             is_first_message = prior_message_count == 0 and chat.title == DEFAULT_CHAT_TITLE

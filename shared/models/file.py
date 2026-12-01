@@ -32,8 +32,6 @@ class File(MongoModel):
 
     batch_id: Optional[str] = None
 
-    dummy: bool = False
-
     source_url: Optional[str] = None
     previous_storage_key: Optional[str] = None
     replace_backup: Optional[dict] = None

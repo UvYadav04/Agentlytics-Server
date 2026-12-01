@@ -218,23 +218,12 @@ async def run_ingestion(ctx, file_id: str, requested_at: str | None = None) -> N
         bucket = get_bucket_name()
 
         try:
-            if file.dummy:
-                sample_path = os.path.join(
-                    engine_bootstrap.ENGINE_DIR, "sample_data", file.filename,
-                )
-                try:
-                    shutil.copy(sample_path, local_path)
-                except Exception as exc:
-                    await _mark_failed(db, file, f"Failed to load sample file: {exc}")
-                    status_for_log = "failed_download"
-                    return
-            else:
-                try:
-                    s3.download_file(bucket, file.storage_key, local_path)
-                except Exception as exc:
-                    await _mark_failed(db, file, f"Failed to download uploaded file from storage: {exc}")
-                    status_for_log = "failed_download"
-                    return
+            try:
+                s3.download_file(bucket, file.storage_key, local_path)
+            except Exception as exc:
+                await _mark_failed(db, file, f"Failed to download uploaded file from storage: {exc}")
+                status_for_log = "failed_download"
+                return
 
             limit = max_size_bytes(file.file_type)
             if limit is not None and os.path.getsize(local_path) > limit:

@@ -9,7 +9,6 @@ from datetime import date, datetime, time as dt_time
 from decimal import Decimal
 from pathlib import Path
 
-from shared.dummy_files import DUMMY_STORAGE_PREFIX
 from shared.storage import get_bucket_name, get_s3_client
 
 MAX_PAGE_ROWS = 500
@@ -21,8 +20,6 @@ MAX_CACHED_FILE_BYTES = 50 * 1024 * 1024
 CACHE_BUDGET_BYTES = 150 * 1024 * 1024
 CACHE_TTL_SECONDS = 600
 CSV_SNIFF_BYTES = 64 * 1024
-
-SAMPLE_DATA_DIR = Path(__file__).resolve().parent.parent / "analyzerEngine" / "sample_data"
 
 
 class PreviewUnavailable(Exception):
@@ -67,21 +64,7 @@ class _ByteCache:
 _cache = _ByteCache(CACHE_BUDGET_BYTES, CACHE_TTL_SECONDS)
 
 
-def is_sample_key(storage_key: str | None) -> bool:
-    return bool(storage_key) and storage_key.startswith(f"{DUMMY_STORAGE_PREFIX}/")
-
-
-def _sample_path(storage_key: str) -> Path:
-    name = os.path.basename(storage_key)
-    path = SAMPLE_DATA_DIR / name
-    if not path.is_file():
-        raise PreviewUnavailable("Preview isn't available for this sample file.")
-    return path
-
-
 def object_size(storage_key: str) -> int:
-    if is_sample_key(storage_key):
-        return _sample_path(storage_key).stat().st_size
     try:
         head = get_s3_client().head_object(Bucket=get_bucket_name(), Key=storage_key)
     except Exception as exc:
@@ -98,14 +81,11 @@ def load_bytes(storage_key: str, max_bytes: int = MAX_CACHED_FILE_BYTES) -> byte
         raise PreviewUnavailable(
             f"This file is too large to preview ({size / (1024 * 1024):.0f} MB). Download it to view it."
         )
-    if is_sample_key(storage_key):
-        data = _sample_path(storage_key).read_bytes()
-    else:
-        try:
-            body = get_s3_client().get_object(Bucket=get_bucket_name(), Key=storage_key)["Body"]
-            data = body.read()
-        except Exception as exc:
-            raise PreviewUnavailable("The original file couldn't be read from storage.") from exc
+    try:
+        body = get_s3_client().get_object(Bucket=get_bucket_name(), Key=storage_key)["Body"]
+        data = body.read()
+    except Exception as exc:
+        raise PreviewUnavailable("The original file couldn't be read from storage.") from exc
     _cache.put(storage_key, data)
     return data
 
@@ -113,10 +93,6 @@ def load_bytes(storage_key: str, max_bytes: int = MAX_CACHED_FILE_BYTES) -> byte
 def read_range(storage_key: str, start: int, length: int) -> bytes:
     if length <= 0:
         return b""
-    if is_sample_key(storage_key):
-        with open(_sample_path(storage_key), "rb") as handle:
-            handle.seek(start)
-            return handle.read(length)
     cached = _cache.get(storage_key)
     if cached is not None:
         return cached[start:start + length]

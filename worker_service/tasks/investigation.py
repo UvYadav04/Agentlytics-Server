@@ -158,9 +158,6 @@ async def _build_catalog(db, workspace_id: str, storage: LocalParquetStore) -> t
     t0 = time.perf_counter()
     docs = await db[FILES].find({"workspace_id": workspace_id, "status": "ready"}).to_list(length=None)
 
-    real_docs = [d for d in docs if not d.get("dummy")]
-    docs = real_docs or docs
-
     refs_to_check: set[str] = set()
     for doc in docs:
         output_ref = doc.get("output_ref") or ""
@@ -1502,11 +1499,14 @@ async def run_investigation(
         except Exception as exc:
             logger.exception("investigation %s failed", investigation_id)
             error_info = classify_llm_error(exc)
-            user_facing = (
-                error_info.user_message
-                if error_info.kind != "unknown"
-                else f"Something went wrong while investigating: {exc}"
-            )
+            if error_info.kind == "rate_limit":
+                user_facing = (
+                    "All configured AI providers are temporarily rate-limited. Please retry in a few seconds."
+                )
+            elif error_info.kind != "unknown":
+                user_facing = error_info.user_message
+            else:
+                user_facing = f"Something went wrong while investigating: {exc}"
             failed_step = direct_route or "orchestrator"
 
             # Record explicit failed step span in monitoring traces

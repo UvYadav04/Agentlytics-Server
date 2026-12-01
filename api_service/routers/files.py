@@ -10,7 +10,6 @@ from pydantic import BaseModel
 from api_service.deps import get_current_user, get_owned_file, get_owned_workspace
 from shared.db import get_db
 from shared import file_preview
-from shared.dummy_files import ensure_dummy_files, mark_real_upload
 from shared.job_timing import now_iso
 from shared.models.file import COLLECTION as FILES
 from shared.models.file import File
@@ -44,7 +43,6 @@ class FileOut(BaseModel):
     error: str | None
     row_count: int | None
     page_count: int | None
-    dummy: bool = False
     pages_done: int | None = None
     pages_total: int | None = None
     source_url: str | None = None
@@ -153,7 +151,6 @@ def _out(f: File) -> FileOut:
         error=f.error,
         row_count=f.row_count,
         page_count=f.page_count,
-        dummy=f.dummy,
         pages_done=f.pages_done,
         pages_total=f.pages_total,
         source_url=f.source_url,
@@ -233,9 +230,6 @@ async def confirm_upload(file_id: str, user: User = Depends(get_current_user)):
     logger.info("confirm_upload: file %s marked processing at +%.1fms",
                 file.id, (time.perf_counter() - t0) * 1000)
 
-    if not file.dummy:
-        await mark_real_upload(get_db(), file.workspace_id)
-
     pool = await get_arq_pool()
     job = await pool.enqueue_job("run_ingestion", file_id=file.id, requested_at=request_received_at)
     logger.info(
@@ -285,8 +279,6 @@ async def replace_file_presign(
     file_id: str, body: ReplacePresignRequest, user: User = Depends(get_current_user)
 ):
     file = await get_owned_file(file_id, user)
-    if file.dummy:
-        raise HTTPException(status_code=400, detail="Sample files can't be replaced.")
     if file.status == "processing":
         raise HTTPException(status_code=409, detail="This file is still processing. Try again once it's done.")
 
@@ -355,8 +347,6 @@ async def replace_file_presign(
 @router.post("/files/{file_id}/replace/confirm", response_model=FileOut)
 async def replace_file_confirm(file_id: str, user: User = Depends(get_current_user)):
     file = await get_owned_file(file_id, user)
-    if file.dummy:
-        raise HTTPException(status_code=400, detail="Sample files can't be replaced.")
     if file.replace_backup is None:
         raise HTTPException(status_code=409, detail="There's no replacement upload waiting for this file.")
 
@@ -382,8 +372,6 @@ async def replace_file_confirm(file_id: str, user: User = Depends(get_current_us
 @router.patch("/files/{file_id}/csv", response_model=FileOut)
 async def patch_csv_file(file_id: str, body: PatchCsvRequest, user: User = Depends(get_current_user)):
     file = await get_owned_file(file_id, user)
-    if file.dummy:
-        raise HTTPException(status_code=400, detail="Sample files can't be edited.")
     if file.file_type != "csv":
         raise HTTPException(status_code=400, detail="Only CSV files can be edited directly.")
 
@@ -443,8 +431,6 @@ async def replace_file_cancel(file_id: str, user: User = Depends(get_current_use
 @router.patch("/files/{file_id}", response_model=FileOut)
 async def rename_file(file_id: str, body: RenameFileRequest, user: User = Depends(get_current_user)):
     file = await get_owned_file(file_id, user)
-    if file.dummy:
-        raise HTTPException(status_code=400, detail="Sample files can't be renamed.")
     name = body.filename.strip()
     if not name or any(ch in name for ch in "/\\") or any(ord(ch) < 32 for ch in name):
         raise HTTPException(status_code=400, detail="Enter a valid file name.")
@@ -462,8 +448,6 @@ async def rename_file(file_id: str, body: RenameFileRequest, user: User = Depend
 @router.get("/files/{file_id}/download", response_model=DownloadResponse)
 async def download_file(file_id: str, user: User = Depends(get_current_user)):
     file = await get_owned_file(file_id, user)
-    if file.dummy:
-        raise HTTPException(status_code=400, detail="Sample files can't be downloaded.")
     if file.status in ("pending_upload", "cancelled"):
         raise HTTPException(status_code=409, detail="This file hasn't finished uploading.")
     return DownloadResponse(url=presign_get(file.storage_key, expires_in=300, download_name=file.filename))
@@ -488,7 +472,6 @@ class FileViewInfo(BaseModel):
     size_bytes: int | None
     url: str | None = None
     raw: bool = False
-    dummy: bool = False
     sheets: list[SheetInfo] = []
 
 
@@ -535,17 +518,12 @@ async def view_file(file_id: str, user: User = Depends(get_current_user)):
     kind = VIEW_KINDS[file.file_type]
     info = FileViewInfo(
         id=file.id, filename=file.filename, file_type=file.file_type, kind=kind, size_bytes=file.size_bytes,
-        dummy=file.dummy,
     )
-    sample = file_preview.is_sample_key(file.storage_key)
     if kind == "pdf":
-        if sample:
-            info.raw = True
-        else:
-            info.url = presign_get(
-                file.storage_key, expires_in=900, download_name=file.filename, inline=True,
-                content_type=VIEW_CONTENT_TYPES["pdf"],
-            )
+        info.url = presign_get(
+            file.storage_key, expires_in=900, download_name=file.filename, inline=True,
+            content_type=VIEW_CONTENT_TYPES["pdf"],
+        )
     elif file.file_type == "xlsx":
         sheets = await _preview(file_preview.xlsx_sheets, file.storage_key)
         info.sheets = [SheetInfo(**s) for s in sheets]
@@ -612,19 +590,14 @@ async def retry_file(file_id: str, user: User = Depends(get_current_user)):
 async def list_files(workspace_id: str, user: User = Depends(get_current_user)):
     await get_owned_workspace(workspace_id, user)
     db = get_db()
-    await ensure_dummy_files(db, workspace_id)
     cursor = db[FILES].find({"workspace_id": workspace_id}).sort("uploaded_at", 1)
     docs = await cursor.to_list(length=500)
-    real_docs = [d for d in docs if not d.get("dummy")]
-    docs = real_docs or docs
     return [_out(File.from_mongo(d)) for d in docs]
 
 
 @router.delete("/files/{file_id}")
 async def delete_file(file_id: str, user: User = Depends(get_current_user)):
     file = await get_owned_file(file_id, user)
-    if file.dummy:
-        raise HTTPException(status_code=400, detail="Sample files can't be deleted.")
 
     for key in {file.storage_key, file.previous_storage_key} - {None}:
         try:

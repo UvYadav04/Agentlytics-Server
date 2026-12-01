@@ -7,7 +7,7 @@ from typing import Any, Literal, Optional
 
 import pandas as pd
 
-from shared.file_preview import _cache, is_sample_key
+from shared.file_preview import _cache
 from shared.storage import get_bucket_name, get_s3_client
 
 logger = logging.getLogger("shared.services.file")
