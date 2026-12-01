@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from api_service.deps import get_current_user, get_owned_file, get_owned_workspace
+from shared import usage
 from shared.db import get_db
 from shared.external_db.time_window import validate_window
 from shared.job_timing import now_iso
@@ -294,8 +295,15 @@ async def _get_accessible_share(share_id: str, user: User) -> tuple[DashboardSha
 @router.post("/workspaces/{workspace_id}/dashboards", response_model=DashboardOut)
 async def create_dashboard(workspace_id: str, body: CreateDashboardRequest, user: User = Depends(get_current_user)):
     await get_owned_workspace(workspace_id, user)
+    required = usage.dashboard_cost_usd()
+    if not await usage.has_credit_capacity(user.id, email=user.email, required_usd=required):
+        raise HTTPException(
+            status.HTTP_402_PAYMENT_REQUIRED,
+            f"Insufficient credits (${required:.2f} required) to create a dashboard.",
+        )
     dashboard = Dashboard(workspace_id=workspace_id, name=body.name, chart_ids=body.chart_ids, created_by=user.id)
     await get_db()[DASHBOARDS].insert_one(dashboard.to_mongo())
+    await usage.record_deliverable_usage(user.id, "dashboard")
     return _out(dashboard)
 
 

@@ -118,13 +118,15 @@ async def _run(
                 pass
             if (not token_usage or token_usage.get("total_tokens", 0) == 0) and result.token_usage:
                 tu = result.token_usage
+                raw_cost = float(tu.get("cost_usd", 0.0) or 0.0)
                 token_usage = {
                     "trace_id": investigation_id,
                     "llm_calls": 1,
                     "prompt_tokens": tu.get("prompt_tokens", 0),
                     "completion_tokens": tu.get("completion_tokens", 0),
                     "total_tokens": tu.get("total_tokens", 0),
-                    "cost_usd": tu.get("cost_usd", 0.0),
+                    "cost_usd": raw_cost,
+                    "billed_cost_usd": round(raw_cost * usage.credit_markup_multiplier(), 8),
                     "models": [{
                         "provider": tu.get("provider", "deepinfra"),
                         "model": tu.get("model", result.model),
@@ -132,7 +134,7 @@ async def _run(
                         "prompt_tokens": tu.get("prompt_tokens", 0),
                         "completion_tokens": tu.get("completion_tokens", 0),
                         "total_tokens": tu.get("total_tokens", 0),
-                        "cost_usd": tu.get("cost_usd", 0.0),
+                        "cost_usd": raw_cost,
                     }],
                 }
 

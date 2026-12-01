@@ -662,7 +662,7 @@ async def _persist_dashboard_bundle(
         if not await usage.has_chart_capacity(user_id, email):
             await _append_event(
                 db, investigation_id, "status",
-                "Chart limit reached - some dashboard charts generated but not saved.",
+                "Credits exhausted - some dashboard charts were generated but not saved.",
             )
             break
 
@@ -710,6 +710,7 @@ async def _persist_dashboard_bundle(
         last_refreshed_at=datetime.now(timezone.utc),
     )
     await db[DASHBOARDS].insert_one(dashboard.to_mongo())
+    await usage.record_deliverable_usage(user_id, "dashboard")
     return chart_ids, dashboard.id
 
 
@@ -723,7 +724,7 @@ async def _persist_live_dashboard(
         if not await usage.has_chart_capacity(user_id, email):
             await _append_event(
                 db, investigation_id, "status",
-                "Chart limit reached - some live dashboard charts were not saved.",
+                "Credits exhausted - some live dashboard charts were not saved.",
             )
             break
         value_columns = chart.get("value_columns") or []
@@ -765,6 +766,7 @@ async def _persist_live_dashboard(
         charts=charts,
     )
     await db[DASHBOARDS].insert_one(dashboard.to_mongo())
+    await usage.record_deliverable_usage(user_id, "dashboard")
     return dashboard.id
 
 
@@ -820,7 +822,7 @@ async def _persist_artifacts(
             if not await usage.has_chart_capacity(user_id, email):
                 await _append_event(
                     db, investigation_id, "status",
-                    "Chart limit reached - a chart was generated but not saved.",
+                    "Credits exhausted - a chart was generated but not saved.",
                 )
                 continue
             chart_id = new_file_id()
@@ -860,7 +862,7 @@ async def _persist_artifacts(
                 if not await usage.has_report_capacity(user_id, email):
                     await _append_event(
                         db, investigation_id, "status",
-                        "Report limit reached - file generated but not saved.",
+                        "Credits exhausted - file generated but not saved.",
                     )
                     continue
                 new_report_id = new_file_id()
@@ -875,7 +877,7 @@ async def _persist_artifacts(
                     title=_artifact_title(ref), status="ready", format=fmt, storage_key=key,
                 )
                 await db[REPORTS].insert_one(report.to_mongo())
-                await usage.increment_reports(user_id)
+                await usage.record_deliverable_usage(user_id, "csv" if fmt == "csv" else "report")
                 if fmt == "csv":
                     csv_file_ids.append(report.id)
                 else:
@@ -1588,6 +1590,31 @@ async def run_investigation(
             message.dashboard_ids = dashboard_ids
             message.files_used = result_collector.files_used
 
+            token_usage = None
+            try:
+                from monitoring import get_monitoring_store
+                token_usage = get_monitoring_store().get_trace_usage_summary(investigation_id)
+                if token_usage is not None:
+                    token_usage["billed_cost_usd"] = round(
+                        float(token_usage.get("cost_usd", 0.0) or 0.0) * usage.credit_markup_multiplier(),
+                        8,
+                    )
+            except Exception:
+                logger.debug("investigation %s: failed to collect failed trace token_usage", investigation_id, exc_info=True)
+            if token_usage is not None:
+                message.token_usage = token_usage
+                if token_usage.get("total_tokens", 0) > 0:
+                    try:
+                        await usage.record_token_usage(
+                            user_id,
+                            prompt_tokens=token_usage.get("prompt_tokens", 0),
+                            completion_tokens=token_usage.get("completion_tokens", 0),
+                            total_tokens=token_usage.get("total_tokens", 0),
+                            cost_usd=token_usage.get("cost_usd", 0.0),
+                        )
+                    except Exception:
+                        logger.debug("investigation %s: failed to record failed run token usage", investigation_id, exc_info=True)
+
             _investigation_outcomes.add(1, {"route": direct_route or "orchestrator", "outcome": "failed"})
             await _append_event(
                 db, investigation_id, "error", user_facing,
@@ -1598,12 +1625,15 @@ async def run_investigation(
                     "reason": str(exc),
                 },
             )
+            inv_fail_set = {
+                "status": "failed", "stage": "failed", "completed_at": _now(),
+                "error_type": error_info.kind, "error_message": str(exc)[:2000],
+            }
+            if token_usage is not None:
+                inv_fail_set["token_usage"] = token_usage
             await db[INVESTIGATIONS].update_one(
                 {"_id": investigation_id},
-                {"$set": {
-                    "status": "failed", "stage": "failed", "completed_at": _now(),
-                    "error_type": error_info.kind, "error_message": str(exc)[:2000],
-                }},
+                {"$set": inv_fail_set},
             )
             await db[MESSAGES].insert_one(message.to_mongo())
             return
@@ -1613,6 +1643,11 @@ async def run_investigation(
         try:
             from monitoring import get_monitoring_store
             token_usage = get_monitoring_store().get_trace_usage_summary(investigation_id)
+            if token_usage is not None:
+                token_usage["billed_cost_usd"] = round(
+                    float(token_usage.get("cost_usd", 0.0) or 0.0) * usage.credit_markup_multiplier(),
+                    8,
+                )
         except Exception:
             logger.debug("investigation %s: failed to collect trace token_usage", investigation_id, exc_info=True)
 

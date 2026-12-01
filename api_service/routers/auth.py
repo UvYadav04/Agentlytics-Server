@@ -8,6 +8,7 @@ from pydantic import BaseModel, field_validator, model_validator
 from pymongo.errors import DuplicateKeyError
 
 from api_service.deps import get_current_user
+from shared import usage
 from shared.auth import (
     ACCESS_TOKEN_COOKIE_NAME,
     MAX_PASSWORD_BYTES,
@@ -191,6 +192,7 @@ async def google_login(body: GoogleLoginRequest, response: Response):
             )
             await db[USERS].insert_one(user.to_mongo())
             await _create_default_workspace(user.id)
+            await usage.get_or_create_usage(user.id)
     else:
         user = User.from_mongo(existing)
 
@@ -214,6 +216,7 @@ async def signup(body: SignupRequest):
         raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists")
 
     await _create_default_workspace(user.id)
+    await usage.get_or_create_usage(user.id)
     await send_verification_email(user.email, user.name, user.email_verification_token)
     return MessageOut(message="Account created - check your email to verify your address before logging in.")
 

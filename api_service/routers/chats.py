@@ -126,16 +126,11 @@ router = APIRouter(tags=["chats"])
 
 
 LIMIT_MESSAGE = (
-    "You've used all 20 free messages. Upgrade for more, or check back once your plan resets."
-)
-
-CHAT_MESSAGE_LIMIT_MESSAGE = (
-    "This chat has reached the 8-message free-tier limit. Start a new chat to keep going."
+    "You've used all your available credits. Add more credits to continue sending messages."
 )
 
 CHAT_LIMIT_MESSAGE = (
-    "You've reached the free-tier limit of 2 chats. Continue in one of your existing chats, "
-    "or upgrade to start new ones."
+    "You've used all your available credits. Add more credits to start a new chat."
 )
 
 
@@ -513,28 +508,11 @@ async def send_message(chat_id: str, body: SendMessageRequest, user: User = Depe
     if body.answer_to:
         raise HTTPException(status.HTTP_409_CONFLICT, "This question is no longer waiting for an answer.")
 
-    chat_has_capacity, user_has_capacity = await asyncio.gather(
-        usage.has_chat_message_capacity(chat_id, email=user.email),
-        usage.has_message_capacity(user.id, email=user.email),
-    )
-
-    if not chat_has_capacity:
+    if not await usage.has_credit_capacity(user.id, email=user.email):
         message = Message(chat_id=chat_id, role="user", content=body.content)
         await get_db()[MESSAGES].insert_one(message.to_mongo())
         logger.info(
-            "send_message: rejected (per-chat message capacity reached) at +%.1fms (chat_id=%s)",
-            (time.perf_counter() - t0) * 1000, chat_id,
-        )
-        return SendMessageResponse(
-            message_id=message.id, investigation_id=None, limited=True,
-            limit_message=CHAT_MESSAGE_LIMIT_MESSAGE,
-        )
-
-    if not user_has_capacity:
-        message = Message(chat_id=chat_id, role="user", content=body.content)
-        await get_db()[MESSAGES].insert_one(message.to_mongo())
-        logger.info(
-            "send_message: rejected (message capacity reached) at +%.1fms (chat_id=%s)",
+            "send_message: rejected (credits exhausted) at +%.1fms (chat_id=%s)",
             (time.perf_counter() - t0) * 1000, chat_id,
         )
         return SendMessageResponse(
@@ -784,7 +762,7 @@ async def retry_message(message_id: str, body: RetryMessageRequest, user: User =
     if question is None or not question.content.strip():
         raise HTTPException(status.HTTP_409_CONFLICT, "Couldn't find the question this answer belongs to.")
 
-    if not await usage.has_message_capacity(user.id, email=user.email):
+    if not await usage.has_credit_capacity(user.id, email=user.email):
         return RetryMessageResponse(
             investigation_id=None, message_id=message.id, limited=True, limit_message=LIMIT_MESSAGE,
         )

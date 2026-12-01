@@ -101,6 +101,18 @@ async def _backfill_bookkeeping(ctx, db, investigation: Investigation, message_d
             lambda: usage.increment_messages(investigation.user_id),
             description=f"reconciliation usage increment (investigation {investigation.id})",
         )
+        tu = getattr(investigation, "token_usage", None) or {}
+        if tu.get("total_tokens", 0) > 0:
+            await _with_retries(
+                lambda: usage.record_token_usage(
+                    investigation.user_id,
+                    prompt_tokens=tu.get("prompt_tokens", 0),
+                    completion_tokens=tu.get("completion_tokens", 0),
+                    total_tokens=tu.get("total_tokens", 0),
+                    cost_usd=tu.get("cost_usd", 0.0),
+                ),
+                description=f"reconciliation token usage increment (investigation {investigation.id})",
+            )
         if result is not _RETRY_FAILED:
             await db[INVESTIGATIONS].update_one(
                 {"_id": investigation.id}, {"$set": {"usage_counted": True}},

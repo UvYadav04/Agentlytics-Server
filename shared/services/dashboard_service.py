@@ -259,6 +259,7 @@ class DashboardService:
                 charts=charts,
             )
             await db[DASHBOARDS].insert_one(dashboard.to_mongo())
+            await usage.record_deliverable_usage(user_id, "dashboard")
             logger.info("Successfully persisted live dashboard %s -> %s in MongoDB", dashboard_id, dashboard.id)
             self._staged_dashboards.pop(dashboard_id, None)
             return dashboard.id
@@ -324,6 +325,7 @@ class DashboardService:
                 last_refreshed_at=now,
             )
             await db[DASHBOARDS].insert_one(dashboard.to_mongo())
+            await usage.record_deliverable_usage(user_id, "dashboard")
             logger.info("Successfully persisted bundle dashboard %s -> %s in MongoDB", dashboard_id, dashboard.id)
             self._staged_dashboards.pop(dashboard_id, None)
             return dashboard.id
