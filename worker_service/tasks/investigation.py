@@ -915,14 +915,18 @@ async def _finalize_investigation_bookkeeping(
     ctx, db, investigation_id: str, chat_id: str, user_id: str, query: str, final_answer: str,
     files_used: list, artifact_refs: list, message_id: str | None = None, supersedes: str | None = None,
     agent: str | None = None, created_artifacts: list[dict] | None = None,
+    token_usage: dict | None = None,
 ) -> None:
+    inv_set: dict = {
+        "status": "completed", "stage": "completed",
+        "final_answer": final_answer, "completed_at": _now(),
+    }
+    if token_usage is not None:
+        inv_set["token_usage"] = token_usage
     await _with_retries(
         lambda: db[INVESTIGATIONS].update_one(
             {"_id": investigation_id},
-            {"$set": {
-                "status": "completed", "stage": "completed",
-                "final_answer": final_answer, "completed_at": _now(),
-            }},
+            {"$set": inv_set},
         ),
         description=f"investigation status update (investigation {investigation_id})",
     )
@@ -931,6 +935,17 @@ async def _finalize_investigation_bookkeeping(
         lambda: usage.increment_messages(user_id),
         description=f"usage increment (investigation {investigation_id})",
     )
+    if token_usage and token_usage.get("total_tokens", 0) > 0:
+        await _with_retries(
+            lambda: usage.record_token_usage(
+                user_id,
+                prompt_tokens=token_usage.get("prompt_tokens", 0),
+                completion_tokens=token_usage.get("completion_tokens", 0),
+                total_tokens=token_usage.get("total_tokens", 0),
+                cost_usd=token_usage.get("cost_usd", 0.0),
+            ),
+            description=f"token usage increment (investigation {investigation_id})",
+        )
     if usage_result is not _RETRY_FAILED:
         await _with_retries(
             lambda: db[INVESTIGATIONS].update_one(
@@ -964,11 +979,13 @@ def _schedule_finalize(
     ctx, db, investigation_id: str, chat_id: str, user_id: str, query: str, final_answer: str,
     files_used: list, artifact_refs: list, message_id: str | None = None, supersedes: str | None = None,
     agent: str | None = None, created_artifacts: list[dict] | None = None,
+    token_usage: dict | None = None,
 ) -> None:
     task = asyncio.create_task(
         _finalize_investigation_bookkeeping(
             ctx, db, investigation_id, chat_id, user_id, query, final_answer, files_used, artifact_refs,
             message_id, supersedes, agent=agent, created_artifacts=created_artifacts,
+            token_usage=token_usage,
         )
     )
     _background_tasks.add(task)
@@ -1592,9 +1609,17 @@ async def run_investigation(
             return
 
         await _set_stage(db, investigation_id, "persisting_results")
+        token_usage = None
+        try:
+            from monitoring import get_monitoring_store
+            token_usage = get_monitoring_store().get_trace_usage_summary(investigation_id)
+        except Exception:
+            logger.debug("investigation %s: failed to collect trace token_usage", investigation_id, exc_info=True)
+
         message = Message(
             chat_id=chat_id, role="assistant", content=result.final_answer, investigation_id=investigation_id,
             follow_up_questions=result.follow_up_questions, files_used=result.files_used,
+            token_usage=token_usage,
             reply_to=retry["reply_to"],
             version=retry["previous_version"] + 1 if retry["retry_of"] else 1,
             retry_of=retry["retry_of"],
@@ -1619,12 +1644,15 @@ async def run_investigation(
             {
                 "message_id": message.id, "chart_ids": chart_ids, "report_id": report_id,
                 "dashboard_ids": dashboard_ids, "replaces_message_id": retry["retry_of"],
+                "token_usage": token_usage,
             },
         )
         logger.info(
-            "investigation %s: result sent (message %s, %d chart(s), report=%s, %d csv(s)); "
+            "investigation %s: result sent (message %s, %d chart(s), report=%s, %d csv(s), tokens=%s, cost=$%s); "
             "finalizing bookkeeping in background",
             investigation_id, message.id, len(chart_ids), report_id, len(csv_file_ids),
+            token_usage.get("total_tokens") if token_usage else None,
+            token_usage.get("cost_usd") if token_usage else None,
         )
 
         created_artifacts = _build_turn_artifacts(
@@ -1634,6 +1662,7 @@ async def run_investigation(
             ctx, db, investigation_id, chat_id, user_id, query, result.final_answer,
             result.files_used, result.artifact_refs, message.id, retry["retry_of"],
             agent=handling_agent, created_artifacts=created_artifacts,
+            token_usage=token_usage,
         )
     finally:
         log_job_finished(logger, "run_investigation", picked_up_at, investigation_id=investigation_id, chat_id=chat_id)

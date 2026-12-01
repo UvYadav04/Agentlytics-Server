@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from openai import OpenAI
 
 from shared.config import get_settings
+
+try:
+    from monitoring.wrappers.llm import record_sdk_llm_span
+except Exception:
+    record_sdk_llm_span = None
 
 logger = logging.getLogger("light_response")
 
@@ -41,6 +46,7 @@ class LightReplyResult:
     model: str
     latency_ms: float
     error: str | None = None
+    token_usage: dict | None = field(default=None)
 
 
 def generate_light_reply(query: str, route: str, timeout: float = 20.0) -> LightReplyResult:
@@ -60,15 +66,16 @@ def generate_light_reply(query: str, route: str, timeout: float = 20.0) -> Light
             error="DEEPINFRA_API_KEY not configured",
         )
 
-    content, error = None, None
+    content, error, response = None, None, None
+    messages = [
+        {"role": "system", "content": _PROMPTS[route]},
+        {"role": "user", "content": query},
+    ]
     try:
         client = OpenAI(api_key=api_key, base_url=DEEPINFRA_BASE_URL, timeout=timeout)
         response = client.chat.completions.create(
             model=model,
-            messages=[
-                {"role": "system", "content": _PROMPTS[route]},
-                {"role": "user", "content": query},
-            ],
+            messages=messages,
             max_tokens=300,
             temperature=0.4,
             extra_body=_DISABLE_THINKING,
@@ -81,10 +88,24 @@ def generate_light_reply(query: str, route: str, timeout: float = 20.0) -> Light
         error = str(exc)
 
     latency_ms = (time.perf_counter() - start) * 1000
+    token_usage = None
+    if record_sdk_llm_span is not None:
+        token_usage = record_sdk_llm_span(
+            name="deepinfra.light_response",
+            provider="deepinfra",
+            model=model,
+            messages=messages,
+            response=response,
+            duration_ms=latency_ms,
+            error=error,
+            tags={"route": route},
+        )
     logger.info(
-        "light_response: route=%s query=%r content_len=%s latency_ms=%.1f model=%s error=%s",
-        route, query, len(content) if content else 0, latency_ms, model, error,
+        "light_response: route=%s query=%r content_len=%s latency_ms=%.1f model=%s tokens=%s error=%s",
+        route, query, len(content) if content else 0, latency_ms, model,
+        token_usage.get("total_tokens") if token_usage else None, error,
     )
     return LightReplyResult(
-        query=query, route=route, content=content, model=model, latency_ms=latency_ms, error=error,
+        query=query, route=route, content=content, model=model, latency_ms=latency_ms,
+        error=error, token_usage=token_usage,
     )

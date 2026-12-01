@@ -109,3 +109,30 @@ async def increment_chats(user_id: str) -> None:
 async def increment_workspaces(user_id: str) -> None:
     await get_or_create_usage(user_id)
     await get_db()[USAGE].update_one({"user_id": user_id}, {"$inc": {"workspaces_created": 1}})
+
+
+async def record_token_usage(
+    user_id: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    cost_usd: float = 0.0,
+) -> None:
+    if not user_id:
+        return
+    p = max(0, int(prompt_tokens or 0))
+    c = max(0, int(completion_tokens or 0))
+    t = max(0, int(total_tokens or (p + c)))
+    cost = max(0.0, float(cost_usd or 0.0))
+    if p == 0 and c == 0 and t == 0 and cost == 0.0:
+        return
+    await get_or_create_usage(user_id)
+    await get_db()[USAGE].update_one(
+        {"user_id": user_id},
+        {"$inc": {
+            "total_prompt_tokens": p,
+            "total_completion_tokens": c,
+            "total_tokens": t,
+            "total_cost_usd": cost,
+        }},
+    )

@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable, Optional, Sequence
 
 from monitoring.context import get_current_span_id, get_current_trace_id
+from monitoring.pricing import calculate_cost
 from monitoring.sanitizer import safe_serialize
 from monitoring.schema import StepType
 from monitoring.wrappers.base import trace_span
@@ -65,7 +66,7 @@ def _serialize_tools(tools: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _extract_usage(result: Any) -> dict[str, int]:
+def extract_usage(result: Any) -> dict[str, int]:
     """Extract token counts from various SDK response objects (OpenAI, AutoGen, etc.)."""
     usage = getattr(result, "usage", None)
     if usage is None:
@@ -79,6 +80,61 @@ def _extract_usage(result: Any) -> dict[str, int]:
         "completion_tokens": int(completion),
         "total_tokens": int(total),
     }
+
+
+_extract_usage = extract_usage
+
+
+def record_sdk_llm_span(
+    name: str,
+    provider: str,
+    model: str,
+    messages: Any,
+    response: Any = None,
+    duration_ms: Optional[float] = None,
+    error: Optional[str] = None,
+    tags: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Record a standalone OpenAI-compatible SDK LLM call as a traced span with tokens & cost."""
+    usage = extract_usage(response)
+    cost = calculate_cost(provider, model, usage["prompt_tokens"], usage["completion_tokens"])
+    summary = {**usage, "cost_usd": cost["cost_usd"], "provider": provider, "model": model}
+
+    try:
+        span_tags = {"provider": provider, "model": model, **(tags or {})}
+        with trace_span(
+            name=name,
+            component=f"llm.{provider}",
+            step_type=StepType.LLM.value,
+            inputs={
+                "messages": _serialize_messages(messages),
+                "provider": provider,
+                "model": model,
+            },
+            tags=span_tags,
+        ) as span:
+            if duration_ms is not None:
+                # Preserve the measured SDK call wall time rather than wrapper overhead.
+                span.start_time = time.time() - (duration_ms / 1000.0)
+            span.set_metric("prompt_tokens", usage["prompt_tokens"])
+            span.set_metric("completion_tokens", usage["completion_tokens"])
+            span.set_metric("total_tokens", usage["total_tokens"])
+            span.set_metric("cost_usd", cost["cost_usd"])
+            span.set_metric("input_cost_usd", cost["input_cost_usd"])
+            span.set_metric("output_cost_usd", cost["output_cost_usd"])
+            span.set_metric("pricing_source", cost["pricing_source"])
+            span.set_metric("provider", provider)
+            span.set_metric("model", model)
+            if response is not None and hasattr(response, "choices") and response.choices:
+                content = getattr(response.choices[0].message, "content", None)
+                span.set_output("content", safe_serialize(content))
+            if error:
+                span.status = "error"
+                span.error = {"type": "LLMError", "message": str(error)}
+    except Exception:
+        logger.debug("record_sdk_llm_span failed cleanly", exc_info=True)
+
+    return summary
 
 
 def trace_llm(name: str = "llm_call", provider: Optional[str] = None, model: Optional[str] = None):
@@ -151,6 +207,35 @@ class MonitoringTracedChatCompletionClient:
         self._provider_name = provider_name
         self._model = model
 
+    def _resolve_active_identity(self) -> tuple[str, str, bool]:
+        """Return (actual_provider, actual_model, fallback_used), unwrapping Langfuse/Fallback layers."""
+        cur = self._inner
+        for _ in range(4):
+            if cur is None:
+                break
+            if hasattr(cur, "active_provider") or hasattr(cur, "fallback_used"):
+                prov = getattr(cur, "active_provider", None) or self._provider_name
+                mod = getattr(cur, "active_model", None) or self._model or prov
+                fb = bool(getattr(cur, "fallback_used", False))
+                return str(prov), str(mod), fb
+            cur = getattr(cur, "_inner", None)
+        return str(self._provider_name), str(self._model or self._provider_name), False
+
+    @staticmethod
+    def _record_usage_and_cost(span: Any, provider: str, model: str, usage: dict[str, int]) -> None:
+        span.set_metric("prompt_tokens", usage["prompt_tokens"])
+        span.set_metric("completion_tokens", usage["completion_tokens"])
+        span.set_metric("total_tokens", usage["total_tokens"])
+        cost = calculate_cost(provider, model, usage["prompt_tokens"], usage["completion_tokens"])
+        span.set_metric("cost_usd", cost["cost_usd"])
+        span.set_metric("input_cost_usd", cost["input_cost_usd"])
+        span.set_metric("output_cost_usd", cost["output_cost_usd"])
+        span.set_metric("pricing_source", cost["pricing_source"])
+        span.set_metric("provider", provider)
+        span.set_metric("model", model)
+        span.tags["provider"] = provider
+        span.tags["model"] = model
+
     async def create(self, messages, *, tools=[], tool_choice="auto", json_output=None,
                       extra_create_args={}, cancellation_token=None):
         inputs = {
@@ -178,10 +263,17 @@ class MonitoringTracedChatCompletionClient:
                 extra_create_args=extra_create_args, cancellation_token=cancellation_token,
             )
 
+            actual_provider, actual_model, fallback_used = self._resolve_active_identity()
+            if fallback_used:
+                span.component = f"llm.{actual_provider}"
+                span.name = f"{actual_provider}.create"
+                span.tags["fallback_used"] = True
+                span.tags["primary_provider"] = self._provider_name
+                span.inputs["provider"] = actual_provider
+                span.inputs["model"] = actual_model
+
             usage = _extract_usage(result)
-            span.set_metric("prompt_tokens", usage["prompt_tokens"])
-            span.set_metric("completion_tokens", usage["completion_tokens"])
-            span.set_metric("total_tokens", usage["total_tokens"])
+            self._record_usage_and_cost(span, actual_provider, actual_model, usage)
 
             tool_calls = [
                 c for c in (result.content if isinstance(result.content, list) else [])
@@ -237,10 +329,17 @@ class MonitoringTracedChatCompletionClient:
                 last_chunk = chunk
                 yield chunk
 
+            actual_provider, actual_model, fallback_used = self._resolve_active_identity()
+            if fallback_used:
+                span.component = f"llm.{actual_provider}"
+                span.name = f"{actual_provider}.create_stream"
+                span.tags["fallback_used"] = True
+                span.tags["primary_provider"] = self._provider_name
+                span.inputs["provider"] = actual_provider
+                span.inputs["model"] = actual_model
+
             usage = _extract_usage(last_chunk)
-            span.set_metric("prompt_tokens", usage["prompt_tokens"])
-            span.set_metric("completion_tokens", usage["completion_tokens"])
-            span.set_metric("total_tokens", usage["total_tokens"])
+            self._record_usage_and_cost(span, actual_provider, actual_model, usage)
             span.set_metric("chunk_count", chunk_count)
             span.set_output("content", safe_serialize(getattr(last_chunk, "content", last_chunk)))
 

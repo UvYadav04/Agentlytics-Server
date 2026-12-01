@@ -18,6 +18,7 @@ from monitoring.context import (
     span_scope,
     trace_scope,
 )
+from monitoring.pricing import calculate_cost, get_model_pricing
 from monitoring.schema import SpanRecord, SpanStatus, StepType, TraceSummary
 from monitoring.storage import MonitoringStore, get_monitoring_store
 from monitoring.wrappers.agents import trace_agent
@@ -55,6 +56,9 @@ __all__ = [
     # Storage
     "MonitoringStore",
     "get_monitoring_store",
+    # Pricing
+    "calculate_cost",
+    "get_model_pricing",
     # Wrappers
     "trace_step",
     "trace_span",

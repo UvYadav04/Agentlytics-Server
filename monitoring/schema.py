@@ -71,6 +71,7 @@ class TraceSummary:
     error_count: int = 0
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
+    total_cost_usd: float = 0.0
     tags: dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 

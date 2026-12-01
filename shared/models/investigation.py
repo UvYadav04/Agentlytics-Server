@@ -34,6 +34,7 @@ class Investigation(MongoModel):
 
     usage_counted: bool = False
     chat_memory_enqueued: bool = False
+    token_usage: Optional[dict] = None
 
     retry_count: int = 0
     reply_to: Optional[str] = None

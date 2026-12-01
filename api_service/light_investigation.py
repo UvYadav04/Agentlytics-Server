@@ -110,8 +110,35 @@ async def _run(
                 )
                 return
 
+            token_usage = None
+            try:
+                from monitoring import get_monitoring_store
+                token_usage = get_monitoring_store().get_trace_usage_summary(investigation_id)
+            except Exception:
+                pass
+            if (not token_usage or token_usage.get("total_tokens", 0) == 0) and result.token_usage:
+                tu = result.token_usage
+                token_usage = {
+                    "trace_id": investigation_id,
+                    "llm_calls": 1,
+                    "prompt_tokens": tu.get("prompt_tokens", 0),
+                    "completion_tokens": tu.get("completion_tokens", 0),
+                    "total_tokens": tu.get("total_tokens", 0),
+                    "cost_usd": tu.get("cost_usd", 0.0),
+                    "models": [{
+                        "provider": tu.get("provider", "deepinfra"),
+                        "model": tu.get("model", result.model),
+                        "calls": 1,
+                        "prompt_tokens": tu.get("prompt_tokens", 0),
+                        "completion_tokens": tu.get("completion_tokens", 0),
+                        "total_tokens": tu.get("total_tokens", 0),
+                        "cost_usd": tu.get("cost_usd", 0.0),
+                    }],
+                }
+
             message = Message(
                 chat_id=chat_id, role="assistant", content=result.content, investigation_id=investigation_id,
+                token_usage=token_usage,
                 reply_to=reply_to,
             )
             await db[MESSAGES].insert_one(message.to_mongo())
@@ -119,13 +146,22 @@ async def _run(
                 {"_id": investigation_id},
                 {"$set": {
                     "status": "completed", "final_answer": result.content,
+                    "token_usage": token_usage,
                     "completed_at": datetime.now(timezone.utc),
                 }},
             )
             await usage.increment_messages(user_id)
+            if token_usage and token_usage.get("total_tokens", 0) > 0:
+                await usage.record_token_usage(
+                    user_id,
+                    prompt_tokens=token_usage.get("prompt_tokens", 0),
+                    completion_tokens=token_usage.get("completion_tokens", 0),
+                    total_tokens=token_usage.get("total_tokens", 0),
+                    cost_usd=token_usage.get("cost_usd", 0.0),
+                )
             await _append_event(
                 db, investigation_id, "completed", "Investigation complete.",
-                {"message_id": message.id, "chart_ids": [], "report_id": None},
+                {"message_id": message.id, "chart_ids": [], "report_id": None, "token_usage": token_usage},
             )
             logger.info(
                 "light_investigation: investigation %s completed via %s route (model=%s, latency_ms=%.1f)",

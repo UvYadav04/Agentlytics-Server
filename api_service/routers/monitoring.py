@@ -77,6 +77,24 @@ async def get_stats(
     }
 
 
+@router.get("/models")
+async def get_model_stats(
+    since_hours: int = Query(default=720, ge=1, le=720),
+    user=Depends(get_optional_user),
+) -> dict[str, Any]:
+    """Get token usage, USD cost, latency, and error rates grouped by LLM provider and model."""
+    store = get_monitoring_store()
+    models = store.get_model_usage_stats(since_hours=since_hours)
+    total_tokens = sum(m["total_tokens"] for m in models)
+    total_cost_usd = round(sum(m["total_cost_usd"] for m in models), 6)
+    return {
+        "since_hours": since_hours,
+        "total_tokens": total_tokens,
+        "total_cost_usd": total_cost_usd,
+        "models": models,
+    }
+
+
 @router.get("/slowest")
 async def get_slowest(
     limit: int = Query(default=20, ge=1, le=100),

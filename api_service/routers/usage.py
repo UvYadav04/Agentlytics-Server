@@ -20,6 +20,10 @@ class UsageOut(BaseModel):
     chats_limit: int
     workspaces_created: int
     workspaces_limit: int
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_tokens: int = 0
+    total_cost_usd: float = 0.0
 
 
 @router.get("/usage", response_model=UsageOut)
@@ -32,4 +36,8 @@ async def get_usage(user: User = Depends(get_current_user)):
         reports_created=u.reports_created, reports_limit=usage.reports_limit(),
         chats_created=u.chats_created, chats_limit=usage.chats_limit(),
         workspaces_created=u.workspaces_created, workspaces_limit=usage.workspaces_limit(),
+        total_prompt_tokens=u.total_prompt_tokens,
+        total_completion_tokens=u.total_completion_tokens,
+        total_tokens=u.total_tokens,
+        total_cost_usd=round(u.total_cost_usd, 6),
     )

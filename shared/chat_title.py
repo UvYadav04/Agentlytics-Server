@@ -9,6 +9,11 @@ from openai import OpenAI
 
 from shared.config import get_settings
 
+try:
+    from monitoring.wrappers.llm import record_sdk_llm_span
+except Exception:
+    record_sdk_llm_span = None
+
 logger = logging.getLogger("chat_title")
 
 DEFAULT_MODEL = "Qwen/Qwen3.5-9B"
@@ -75,15 +80,16 @@ def generate_title(query: str, timeout: float = 15.0) -> ChatTitleResult:
             error="DEEPINFRA_API_KEY not configured", fallback=True,
         )
 
-    title, error = None, None
+    title, error, response = None, None, None
+    messages = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": query[:2000]},
+    ]
     try:
         client = OpenAI(api_key=api_key, base_url=DEEPINFRA_BASE_URL, timeout=timeout)
         response = client.chat.completions.create(
             model=model,
-            messages=[
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": query[:2000]},
-            ],
+            messages=messages,
             max_tokens=30,
             temperature=0.3,
             extra_body=_DISABLE_THINKING,
@@ -96,6 +102,16 @@ def generate_title(query: str, timeout: float = 15.0) -> ChatTitleResult:
         error = str(exc)
 
     latency_ms = (time.perf_counter() - start) * 1000
+    if record_sdk_llm_span is not None:
+        record_sdk_llm_span(
+            name="deepinfra.chat_title",
+            provider="deepinfra",
+            model=model,
+            messages=messages,
+            response=response,
+            duration_ms=latency_ms,
+            error=error,
+        )
     fallback = not title
     if fallback:
         title = _heuristic_title(query)

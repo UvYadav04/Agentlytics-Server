@@ -19,6 +19,7 @@ class Message(MongoModel):
     dashboard_ids: list[str] = Field(default_factory=list)
     files_used: list[str] = Field(default_factory=list)
     follow_up_questions: list[str] = Field(default_factory=list)
+    token_usage: Optional[dict] = None
     reply_to: Optional[str] = None
     version: int = 1
     retry_of: Optional[str] = None

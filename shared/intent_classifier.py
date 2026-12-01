@@ -15,9 +15,11 @@ logger = logging.getLogger("intent_classifier")
 
 try:
     from monitoring.wrappers.base import trace_step
+    from monitoring.wrappers.llm import record_sdk_llm_span
 except Exception:
     def trace_step(*args, **kwargs):
         return lambda fn: fn
+    record_sdk_llm_span = None
 
 DEFAULT_MODEL = "Qwen/Qwen3.5-9B"
 DEEPINFRA_BASE_URL = "https://api.deepinfra.com/v1/openai"
@@ -163,15 +165,16 @@ def classify_intent(query: str, history: list[str] | None = None, timeout: float
                 labels=[intent], scores=[confidence], latency_ms=latency_ms, error=None, cached=True,
             )
 
-    labels, scores, top_label, top_score, error = [], [], None, 0.0, None
+    labels, scores, top_label, top_score, error, response = [], [], None, 0.0, None, None
+    messages = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
     try:
         client = OpenAI(api_key=api_key, base_url=DEEPINFRA_BASE_URL, timeout=timeout)
         response = client.chat.completions.create(
             model=model,
-            messages=[
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ],
+            messages=messages,
             max_tokens=200,
             temperature=0,
             response_format={"type": "json_object"},
@@ -192,6 +195,17 @@ def classify_intent(query: str, history: list[str] | None = None, timeout: float
         error = str(exc)
 
     latency_ms = (time.perf_counter() - start) * 1000
+    if record_sdk_llm_span is not None:
+        record_sdk_llm_span(
+            name="deepinfra.intent_classifier",
+            provider="deepinfra",
+            model=model,
+            messages=messages,
+            response=response,
+            duration_ms=latency_ms,
+            error=error,
+            tags={"intent": top_label or "unknown"},
+        )
     logger.info(
         "intent_classifier: query=%r top_label=%s top_score=%.3f latency_ms=%.1f model=%s error=%s",
         query, top_label, top_score, latency_ms, model, error,

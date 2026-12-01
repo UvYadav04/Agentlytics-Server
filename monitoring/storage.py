@@ -11,10 +11,12 @@ import logging
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
+from monitoring.pricing import calculate_cost, normalize_provider
 from monitoring.sanitizer import safe_json_dumps
 from monitoring.schema import SpanRecord, SpanStatus, StepType
 
@@ -80,6 +82,9 @@ class MonitoringStore:
                     prompt_tokens INTEGER DEFAULT 0,
                     completion_tokens INTEGER DEFAULT 0,
                     total_tokens INTEGER DEFAULT 0,
+                    provider TEXT,
+                    model TEXT,
+                    cost_usd REAL DEFAULT 0.0,
                     inputs_json TEXT,
                     outputs_json TEXT,
                     metrics_json TEXT,
@@ -88,17 +93,30 @@ class MonitoringStore:
                     created_at TEXT NOT NULL
                 )
                 """)
+                # Migrate existing traces.db tables safely
+                existing_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(spans)").fetchall()
+                }
+                if "provider" not in existing_cols:
+                    conn.execute("ALTER TABLE spans ADD COLUMN provider TEXT")
+                if "model" not in existing_cols:
+                    conn.execute("ALTER TABLE spans ADD COLUMN model TEXT")
+                if "cost_usd" not in existing_cols:
+                    conn.execute("ALTER TABLE spans ADD COLUMN cost_usd REAL DEFAULT 0.0")
+
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id, start_time)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_parent ON spans(parent_span_id)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_component ON spans(component, start_time)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_step_type ON spans(step_type, start_time)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_status ON spans(status)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_provider_model ON spans(provider, model, start_time)")
                 conn.commit()
         except Exception:
             logger.exception("Failed to initialize monitoring storage at %s", self.db_path)
 
-    def _get_connection(self) -> sqlite3.Connection:
-        """Create a connection with WAL mode and generous busy timeout."""
+    @contextmanager
+    def _get_connection(self) -> Iterator[sqlite3.Connection]:
+        """Create a connection with WAL mode and generous busy timeout, closing on exit."""
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=10.0,
@@ -108,25 +126,57 @@ class MonitoringStore:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _extract_span_provider_model(
+        step_type: str,
+        component: str,
+        metrics: Optional[dict[str, Any]],
+        tags: Optional[dict[str, Any]],
+        inputs: Optional[dict[str, Any]],
+    ) -> tuple[Optional[str], Optional[str]]:
+        m = metrics or {}
+        t = tags or {}
+        inp = inputs or {}
+        raw_prov = m.get("provider") or t.get("provider") or inp.get("provider")
+        if not raw_prov and component and component.startswith("llm."):
+            raw_prov = component[4:]
+        provider = normalize_provider(raw_prov) if raw_prov else None
+        raw_mod = m.get("model") or t.get("model") or inp.get("model")
+        model = str(raw_mod).strip() if raw_mod and str(raw_mod).strip().lower() != "default" else None
+        return provider, model
 
     def save_span(self, span: SpanRecord) -> None:
         """Insert or replace a span record."""
         metrics = span.metrics or {}
-        prompt_tokens = metrics.get("prompt_tokens") or 0
-        completion_tokens = metrics.get("completion_tokens") or 0
-        total_tokens = metrics.get("total_tokens") or (prompt_tokens + completion_tokens)
+        prompt_tokens = int(metrics.get("prompt_tokens") or 0)
+        completion_tokens = int(metrics.get("completion_tokens") or 0)
+        total_tokens = int(metrics.get("total_tokens") or (prompt_tokens + completion_tokens))
+        provider, model = self._extract_span_provider_model(
+            span.step_type, span.component, metrics, span.tags, span.inputs,
+        )
+        cost_usd = metrics.get("cost_usd")
+        if cost_usd is None and span.step_type == StepType.LLM.value and (prompt_tokens > 0 or completion_tokens > 0):
+            cost_usd = calculate_cost(provider, model, prompt_tokens, completion_tokens)["cost_usd"]
+        cost_usd = float(cost_usd or 0.0)
 
         query = """
         INSERT INTO spans (
             span_id, trace_id, parent_span_id, step_name, component, step_type,
             status, start_time, end_time, duration_ms, ttft_ms,
             prompt_tokens, completion_tokens, total_tokens,
+            provider, model, cost_usd,
             inputs_json, outputs_json, metrics_json, error_json, tags_json, created_at
         ) VALUES (
             :span_id, :trace_id, :parent_span_id, :step_name, :component, :step_type,
             :status, :start_time, :end_time, :duration_ms, :ttft_ms,
             :prompt_tokens, :completion_tokens, :total_tokens,
+            :provider, :model, :cost_usd,
             :inputs_json, :outputs_json, :metrics_json, :error_json, :tags_json, :created_at
         )
         ON CONFLICT(span_id) DO UPDATE SET
@@ -137,6 +187,9 @@ class MonitoringStore:
             prompt_tokens = excluded.prompt_tokens,
             completion_tokens = excluded.completion_tokens,
             total_tokens = excluded.total_tokens,
+            provider = excluded.provider,
+            model = excluded.model,
+            cost_usd = excluded.cost_usd,
             outputs_json = excluded.outputs_json,
             metrics_json = excluded.metrics_json,
             error_json = excluded.error_json
@@ -157,6 +210,9 @@ class MonitoringStore:
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
+            "provider": provider,
+            "model": model,
+            "cost_usd": cost_usd,
             "inputs_json": safe_json_dumps(span.inputs),
             "outputs_json": safe_json_dumps(span.outputs),
             "metrics_json": safe_json_dumps(span.metrics),
@@ -211,6 +267,188 @@ class MonitoringStore:
             "spans": spans,
         }
 
+    @staticmethod
+    def _resolve_row_provider_model(row: sqlite3.Row) -> tuple[str, str]:
+        prov = row["provider"] if "provider" in row.keys() else None
+        mod = row["model"] if "model" in row.keys() else None
+        if not prov or not mod:
+            tags = {}
+            inputs = {}
+            metrics = {}
+            for col, target in (("tags_json", tags), ("inputs_json", inputs), ("metrics_json", metrics)):
+                raw = row[col] if col in row.keys() else None
+                if raw:
+                    try:
+                        target.update(json.loads(raw))
+                    except Exception:
+                        pass
+            if not prov:
+                comp = row["component"] or ""
+                prov = (
+                    metrics.get("provider")
+                    or tags.get("provider")
+                    or inputs.get("provider")
+                    or (comp[4:] if comp.startswith("llm.") else comp)
+                )
+            if not mod:
+                raw_mod = metrics.get("model") or tags.get("model") or inputs.get("model")
+                if raw_mod and str(raw_mod).strip().lower() != "default":
+                    mod = str(raw_mod).strip()
+        return normalize_provider(prov), str(mod or "default").strip()
+
+    def get_trace_usage_summary(self, trace_id: str) -> dict[str, Any]:
+        """Aggregate token usage, USD cost, and per-model breakdown for a single query/investigation."""
+        query = """
+        SELECT provider, model, component, prompt_tokens, completion_tokens, total_tokens,
+               cost_usd, tags_json, inputs_json, metrics_json
+        FROM spans
+        WHERE step_type = 'llm'
+          AND (trace_id = ? OR json_extract(tags_json, '$.investigation_id') = ?)
+        """
+        prompt_sum = 0
+        completion_sum = 0
+        total_sum = 0
+        cost_sum = 0.0
+        llm_calls = 0
+        by_model: dict[tuple[str, str], dict[str, Any]] = {}
+
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(query, (trace_id, trace_id)).fetchall()
+            for r in rows:
+                llm_calls += 1
+                p_tok = int(r["prompt_tokens"] or 0)
+                c_tok = int(r["completion_tokens"] or 0)
+                t_tok = int(r["total_tokens"] or (p_tok + c_tok))
+                prov, mod = self._resolve_row_provider_model(r)
+                row_cost = float(r["cost_usd"] or 0.0)
+                if row_cost == 0.0 and (p_tok > 0 or c_tok > 0):
+                    row_cost = calculate_cost(prov, mod, p_tok, c_tok)["cost_usd"]
+
+                prompt_sum += p_tok
+                completion_sum += c_tok
+                total_sum += t_tok
+                cost_sum += row_cost
+
+                key = (prov, mod)
+                bucket = by_model.setdefault(
+                    key,
+                    {
+                        "provider": prov,
+                        "model": mod,
+                        "calls": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "cost_usd": 0.0,
+                    },
+                )
+                bucket["calls"] += 1
+                bucket["prompt_tokens"] += p_tok
+                bucket["completion_tokens"] += c_tok
+                bucket["total_tokens"] += t_tok
+                bucket["cost_usd"] += row_cost
+        except Exception:
+            logger.exception("Failed to aggregate trace usage for %s", trace_id)
+
+        models_list = [
+            {**b, "cost_usd": round(b["cost_usd"], 6)}
+            for b in sorted(by_model.values(), key=lambda x: x["total_tokens"], reverse=True)
+        ]
+        return {
+            "trace_id": trace_id,
+            "llm_calls": llm_calls,
+            "prompt_tokens": prompt_sum,
+            "completion_tokens": completion_sum,
+            "total_tokens": total_sum,
+            "cost_usd": round(cost_sum, 6),
+            "models": models_list,
+        }
+
+    def get_model_usage_stats(self, since_hours: int = 720) -> list[dict[str, Any]]:
+        """Aggregate LLM token usage, USD cost, latency, and error rate per (provider, model)."""
+        cutoff = time.time() - (since_hours * 3600)
+        query = """
+        SELECT provider, model, component, status, duration_ms, ttft_ms,
+               prompt_tokens, completion_tokens, total_tokens, cost_usd,
+               tags_json, inputs_json, metrics_json
+        FROM spans
+        WHERE step_type = 'llm' AND start_time >= ?
+        """
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        try:
+            with self._get_connection() as conn:
+                rows = conn.execute(query, (cutoff,)).fetchall()
+            for r in rows:
+                prov, mod = self._resolve_row_provider_model(r)
+                p_tok = int(r["prompt_tokens"] or 0)
+                c_tok = int(r["completion_tokens"] or 0)
+                t_tok = int(r["total_tokens"] or (p_tok + c_tok))
+                row_cost = float(r["cost_usd"] or 0.0)
+                if row_cost == 0.0 and (p_tok > 0 or c_tok > 0):
+                    row_cost = calculate_cost(prov, mod, p_tok, c_tok)["cost_usd"]
+
+                key = (prov, mod)
+                g = groups.setdefault(
+                    key,
+                    {
+                        "provider": prov,
+                        "model": mod,
+                        "total_calls": 0,
+                        "error_count": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "total_cost_usd": 0.0,
+                        "durations": [],
+                        "ttfts": [],
+                    },
+                )
+                g["total_calls"] += 1
+                if r["status"] == "error":
+                    g["error_count"] += 1
+                g["prompt_tokens"] += p_tok
+                g["completion_tokens"] += c_tok
+                g["total_tokens"] += t_tok
+                g["total_cost_usd"] += row_cost
+                if r["duration_ms"] is not None:
+                    g["durations"].append(float(r["duration_ms"]))
+                if r["ttft_ms"] is not None:
+                    g["ttfts"].append(float(r["ttft_ms"]))
+        except Exception:
+            logger.exception("Failed to aggregate model usage stats")
+            return []
+
+        out: list[dict[str, Any]] = []
+        for g in groups.values():
+            calls = g["total_calls"]
+            durs = sorted(g["durations"])
+            ttfts = g["ttfts"]
+            avg_dur = round(sum(durs) / len(durs), 2) if durs else 0.0
+            p50_dur = round(durs[int(len(durs) * 0.50)], 2) if durs else 0.0
+            p95_dur = round(durs[int(len(durs) * 0.95)], 2) if durs else 0.0
+            avg_ttft = round(sum(ttfts) / len(ttfts), 2) if ttfts else None
+            total_cost = round(g["total_cost_usd"], 6)
+            out.append({
+                "provider": g["provider"],
+                "model": g["model"],
+                "total_calls": calls,
+                "error_count": g["error_count"],
+                "error_rate_pct": round((g["error_count"] / calls) * 100.0, 2) if calls else 0.0,
+                "prompt_tokens": g["prompt_tokens"],
+                "completion_tokens": g["completion_tokens"],
+                "total_tokens": g["total_tokens"],
+                "total_cost_usd": total_cost,
+                "avg_cost_per_call_usd": round(total_cost / calls, 6) if calls else 0.0,
+                "avg_duration_ms": avg_dur,
+                "p50_duration_ms": p50_dur,
+                "p95_duration_ms": p95_dur,
+                "avg_ttft_ms": avg_ttft,
+            })
+
+        out.sort(key=lambda x: (x["total_cost_usd"], x["total_tokens"], x["total_calls"]), reverse=True)
+        return out
+
     def get_traces_summary(
         self, limit: int = 50, offset: int = 0, status: Optional[str] = None
     ) -> list[dict[str, Any]]:
@@ -223,6 +461,10 @@ class MonitoringStore:
                         (SELECT s.step_type FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) IN ('llm', 'tool', 'database', 'retriever', 'reranker', 'router')
                         OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'deepinfra%'
                         OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'openai%'
+                        OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'cerebras%'
+                        OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'groq%'
+                        OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'gemini%'
+                        OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'openrouter%'
                         OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'execute_%'
                         OR (SELECT s.step_name FROM spans s WHERE s.trace_id = t.trace_id LIMIT 1) LIKE 'inspect_%'
                     )
@@ -249,6 +491,7 @@ class MonitoringStore:
             SUM(t.prompt_tokens) as total_prompt_tokens,
             SUM(t.completion_tokens) as total_completion_tokens,
             SUM(t.total_tokens) as total_tokens,
+            SUM(COALESCE(t.cost_usd, 0.0)) as total_cost_usd,
             MAX(t.created_at) as created_at,
             (SELECT s.step_name FROM spans s WHERE (s.trace_id = t.trace_id OR json_extract(s.tags_json, '$.investigation_id') = COALESCE(json_extract(t.tags_json, '$.investigation_id'), t.trace_id)) AND (s.parent_span_id IS NULL OR s.parent_span_id = '') LIMIT 1) as root_step_name,
             (SELECT s.component FROM spans s WHERE (s.trace_id = t.trace_id OR json_extract(s.tags_json, '$.investigation_id') = COALESCE(json_extract(t.tags_json, '$.investigation_id'), t.trace_id)) AND (s.parent_span_id IS NULL OR s.parent_span_id = '') LIMIT 1) as root_component,
@@ -344,7 +587,15 @@ class MonitoringStore:
 
                     prompt_toks = d.get("total_prompt_tokens") or 0
                     comp_toks = d.get("total_completion_tokens") or 0
-                    cost_usd = round((prompt_toks * 0.0015 + comp_toks * 0.002) / 1000.0, 4)
+                    raw_cost = float(d.get("total_cost_usd") or 0.0)
+                    trace_usage = self.get_trace_usage_summary(d["trace_id"]) if (raw_cost == 0.0 and (prompt_toks > 0 or comp_toks > 0)) or d.get("total_spans", 0) > 1 else None
+                    if raw_cost > 0.0:
+                        cost_usd = round(raw_cost, 6)
+                    elif trace_usage is not None:
+                        cost_usd = trace_usage["cost_usd"]
+                    else:
+                        cost_usd = calculate_cost(None, None, prompt_toks, comp_toks)["cost_usd"]
+                    models_used = trace_usage["models"] if trace_usage is not None else []
 
                     created_iso = d.get("created_at") or ""
                     time_display = created_iso[11:19] if len(created_iso) >= 19 else ""
@@ -356,6 +607,7 @@ class MonitoringStore:
                     d["status"] = stat
                     d["latency_s"] = round(total_ms / 1000.0, 2)
                     d["cost_usd"] = cost_usd
+                    d["models"] = models_used
                     d["time_display"] = time_display
 
                     # Clean up internal join fields
@@ -466,6 +718,7 @@ class MonitoringStore:
                     SUM(prompt_tokens) as total_prompt_tokens,
                     SUM(completion_tokens) as total_completion_tokens,
                     SUM(total_tokens) as total_tokens,
+                    SUM(COALESCE(cost_usd, 0.0)) as total_cost_usd,
                     SUM(CASE WHEN step_type = 'llm' THEN 1 ELSE 0 END) as llm_calls,
                     SUM(CASE WHEN step_type = 'database' THEN 1 ELSE 0 END) as database_calls
                 FROM spans
@@ -477,6 +730,13 @@ class MonitoringStore:
                 total_tokens = s_row["total_tokens"] or (prompt_tokens + completion_tokens)
                 llm_calls = s_row["llm_calls"] or 0
                 database_calls = s_row["database_calls"] or 0
+                model_stats = self.get_model_usage_stats(since_hours=720)
+                total_cost_usd = round(
+                    sum(m["total_cost_usd"] for m in model_stats)
+                    if model_stats
+                    else float(s_row["total_cost_usd"] or 0.0),
+                    6,
+                )
 
                 # 3. Timeline by day
                 timeline = []
@@ -509,6 +769,7 @@ class MonitoringStore:
                     "totalTokens": total_tokens,
                     "inputTokens": prompt_tokens,
                     "outputTokens": completion_tokens,
+                    "totalCostUsd": total_cost_usd,
                     "llmCallsCount": llm_calls,
                     "databaseCallsCount": database_calls,
                 }
@@ -517,6 +778,7 @@ class MonitoringStore:
                     "metrics": metrics,
                     "timeline": timeline,
                     "componentStats": self.get_component_stats(since_hours=720),
+                    "modelStats": model_stats,
                     "slowestSpans": self.get_slowest_spans(limit=20),
                     "recentTraces": self.get_traces_summary(limit=50),
                 }
