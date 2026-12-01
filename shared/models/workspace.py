@@ -10,4 +10,5 @@ COLLECTION = "workspaces"
 class Workspace(MongoModel):
     user_id: str
     name: str
+    is_default: bool = False
     created_at: datetime = Field(default_factory=utcnow)

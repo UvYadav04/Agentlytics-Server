@@ -115,8 +115,10 @@ async def has_chat_creation_capacity(user_id: str, email: str | None = None) -> 
 async def has_workspace_creation_capacity(user_id: str, email: str | None = None) -> bool:
     if is_admin_email(email):
         return True
-    usage = await get_or_create_usage(user_id)
-    return usage.workspaces_created < workspaces_limit()
+    from shared.models.workspace import COLLECTION as WORKSPACES
+
+    active_count = await get_db()[WORKSPACES].count_documents({"user_id": user_id})
+    return active_count < workspaces_limit()
 
 
 async def increment_messages(user_id: str) -> None:
@@ -141,6 +143,12 @@ async def increment_chats(user_id: str) -> None:
 async def increment_workspaces(user_id: str) -> None:
     await get_or_create_usage(user_id)
     await get_db()[USAGE].update_one({"user_id": user_id}, {"$inc": {"workspaces_created": 1}})
+
+
+async def decrement_workspaces(user_id: str) -> None:
+    usage = await get_or_create_usage(user_id)
+    if usage.workspaces_created > 0:
+        await get_db()[USAGE].update_one({"user_id": user_id}, {"$inc": {"workspaces_created": -1}})
 
 
 async def record_token_usage(

@@ -123,16 +123,29 @@ class UserOut(BaseModel):
     picture: str | None = None
     email_verified: bool
     has_password: bool
+    default_workspace_id: str | None = None
 
 
 class MessageOut(BaseModel):
     message: str
 
 
-def _user_out(user: User) -> UserOut:
+async def _default_workspace_id(user_id: str) -> str | None:
+    doc = await (
+        get_db()[WORKSPACES]
+        .find({"user_id": user_id}, {"_id": 1})
+        .sort([("is_default", -1), ("created_at", 1)])
+        .limit(1)
+        .to_list(length=1)
+    )
+    return doc[0]["_id"] if doc else None
+
+
+def _user_out(user: User, default_workspace_id: str | None = None) -> UserOut:
     return UserOut(
         id=user.id, email=user.email, name=user.name, picture=user.picture,
         email_verified=user.email_verified, has_password=user.password_hash is not None,
+        default_workspace_id=default_workspace_id,
     )
 
 
@@ -154,7 +167,7 @@ def _set_auth_cookie(response: Response, token: str) -> None:
 
 
 async def _create_default_workspace(user_id: str) -> None:
-    workspace = Workspace(user_id=user_id, name="Workspace1")
+    workspace = Workspace(user_id=user_id, name="Workspace1", is_default=True)
     await get_db()[WORKSPACES].insert_one(workspace.to_mongo())
 
 
@@ -198,7 +211,7 @@ async def google_login(body: GoogleLoginRequest, response: Response):
 
     token = create_access_token(user.id, user.email)
     _set_auth_cookie(response, token)
-    return _user_out(user)
+    return _user_out(user, await _default_workspace_id(user.id))
 
 
 @router.post("/auth/signup", response_model=MessageOut)
@@ -280,7 +293,7 @@ async def login(body: LoginRequest, response: Response):
 
     token = create_access_token(user.id, user.email)
     _set_auth_cookie(response, token)
-    return _user_out(user)
+    return _user_out(user, await _default_workspace_id(user.id))
 
 
 @router.post("/auth/forgot-password", response_model=MessageOut)
@@ -316,7 +329,7 @@ async def change_password(body: ChangePasswordRequest, user: User = Depends(get_
 
 @router.get("/me", response_model=UserOut)
 async def me(user: User = Depends(get_current_user)):
-    return _user_out(user)
+    return _user_out(user, await _default_workspace_id(user.id))
 
 
 @router.post("/auth/logout")
