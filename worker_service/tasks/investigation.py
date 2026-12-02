@@ -1460,36 +1460,43 @@ async def run_investigation(
             await _set_stage(db, investigation_id, "running")
 
             try:
-                result, handling_agent = await _dispatch(_without_turn(thread_context, retry["retry_of"], query))
-            except Exception as exc:
-                error_info = classify_llm_error(exc)
-                active_key = direct_route or "orchestrator"
-                turns_map = normalize_recent_turns(thread_context.get("recent_turns"))
-                active_turns = turns_map.get(active_key, [])
-                safe_to_retry = (
-                    error_info.kind == "token_limit"
-                    and len(active_turns) > 1
-                    and not result_collector.chart_paths
-                    and not result_collector.artifacts
-                )
-                if safe_to_retry:
-                    await on_event({
-                        "type": "status",
-                        "message": "Hit the AI provider's token limit - compressing context and retrying...",
-                    })
-                    await _set_stage(db, investigation_id, "retrying")
-                    new_summary, kept_turns = await compress_context(
-                        thread_context.get("summary", ""), active_turns,
-                    )
-                    updated_map = {**turns_map, active_key: kept_turns}
-                    thread_context = {**thread_context, "summary": new_summary, "recent_turns": updated_map}
-                    await db[CHATS].update_one(
-                        {"_id": chat_id}, {"$set": {"summary": new_summary, "recent_turns": updated_map}},
-                    )
-                    await _set_stage(db, investigation_id, "running")
+                from llm_provider.events import bind_event_callback
+            except Exception:
+                bind_event_callback = None
+
+            dispatch_cm = bind_event_callback(on_event) if bind_event_callback is not None else nullcontext()
+            with dispatch_cm:
+                try:
                     result, handling_agent = await _dispatch(_without_turn(thread_context, retry["retry_of"], query))
-                else:
-                    raise
+                except Exception as exc:
+                    error_info = classify_llm_error(exc)
+                    active_key = direct_route or "orchestrator"
+                    turns_map = normalize_recent_turns(thread_context.get("recent_turns"))
+                    active_turns = turns_map.get(active_key, [])
+                    safe_to_retry = (
+                        error_info.kind == "token_limit"
+                        and len(active_turns) > 1
+                        and not result_collector.chart_paths
+                        and not result_collector.artifacts
+                    )
+                    if safe_to_retry:
+                        await on_event({
+                            "type": "status",
+                            "message": "Hit the AI provider's token limit - compressing context and retrying...",
+                        })
+                        await _set_stage(db, investigation_id, "retrying")
+                        new_summary, kept_turns = await compress_context(
+                            thread_context.get("summary", ""), active_turns,
+                        )
+                        updated_map = {**turns_map, active_key: kept_turns}
+                        thread_context = {**thread_context, "summary": new_summary, "recent_turns": updated_map}
+                        await db[CHATS].update_one(
+                            {"_id": chat_id}, {"$set": {"summary": new_summary, "recent_turns": updated_map}},
+                        )
+                        await _set_stage(db, investigation_id, "running")
+                        result, handling_agent = await _dispatch(_without_turn(thread_context, retry["retry_of"], query))
+                    else:
+                        raise
         except InvestigationCancelled:
             _investigation_outcomes.add(1, {"route": direct_route or "orchestrator", "outcome": "cancelled"})
             await db[INVESTIGATIONS].update_one(

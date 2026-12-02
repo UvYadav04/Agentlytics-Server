@@ -46,6 +46,10 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini/gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini/gemini-2.5-pro": (1.25, 10.00),
     "gemini/gemini-2.0-flash": (0.10, 0.40),
+    # Vertex AI
+    "vertex/openai/gpt-oss-120b-maas": (0.09, 0.36),
+    "vertex/google/gemini-3.5-flash-lite": (0.30, 2.50),
+    "vertex/google/gemini-2.5-flash-lite": (0.10, 0.40),
     # OpenAI
     "openai/gpt-4o-mini": (0.15, 0.60),
     "openai/gpt-4o": (2.50, 10.00),
@@ -58,6 +62,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     # Provider-agnostic model fallbacks
     "gpt-oss-120b": (0.20, 0.60),
     "openai/gpt-oss-120b": (0.15, 0.60),
+    "openai/gpt-oss-120b-maas": (0.09, 0.36),
     "openai/gpt-oss-20b": (0.075, 0.30),
     "qwen/qwen3-32b": (0.10, 0.30),
     "qwen/qwen3.5-9b": (0.05, 0.15),
@@ -72,6 +77,7 @@ PROVIDER_DEFAULT_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "deepinfra": (0.10, 0.40),
     "openrouter": (0.20, 0.60),
     "gemini": (0.15, 0.60),
+    "vertex": (0.09, 0.36),
     "openai": (0.50, 1.50),
     "anthropic": (3.00, 15.00),
     "azure": (0.50, 1.50),

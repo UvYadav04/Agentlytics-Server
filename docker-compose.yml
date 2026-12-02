@@ -51,6 +51,7 @@ services:
       PARQUET_ROOT: /data/parquet
       SANDBOX_SOCKET_ROOT: /data/sandbox_sockets
       MEMORY_ROOT: /data/memory
+      GOOGLE_APPLICATION_CREDENTIALS: /app/secrets/agentlytics-d72ad8be056e.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -63,6 +64,7 @@ services:
       - ./analyzerEngine:/app/analyzerEngine
       - ./worker_service:/app/worker_service
       - ./monitoring:/app/monitoring
+      - ./secrets:/app/secrets:ro
     depends_on:
       - redis
 
