@@ -8,14 +8,26 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from api_service.deps import get_current_user, get_owned_file, get_owned_workspace
-from shared.db import get_db
 from shared import file_preview
+from shared.db import get_db
+from shared.file_reingest import build_reingest_update, cleanup_snapshot
+from shared.google_sheets import (
+    GoogleSheetError,
+    ManualRefreshRateLimited,
+    fetch_google_sheet,
+    is_google_sheet_file,
+    mark_auto_sync_checked,
+    schedule_auto_sync_for_files,
+    trigger_manual_refresh,
+)
 from shared.job_timing import now_iso
+from shared.models.base import utcnow
 from shared.models.file import COLLECTION as FILES
 from shared.models.file import File
 from shared.models.user import User
 from shared.redis_client import get_arq_pool
 from shared.storage import (
+    build_google_sheet_key,
     build_upload_key,
     delete_object,
     get_bucket_name,
@@ -46,8 +58,17 @@ class FileOut(BaseModel):
     pages_done: int | None = None
     pages_total: int | None = None
     source_url: str | None = None
+    source_type: str | None = None
+    last_synced_at: str | None = None
+    sync_status: str | None = None
+    sync_error: str | None = None
     warning: str | None = None
     replacing: bool = False
+
+
+class ConnectGoogleSheetRequest(BaseModel):
+    url: str
+    filename: str | None = None
 
 
 class PresignRequest(BaseModel):
@@ -92,51 +113,12 @@ DOCUMENT_TYPES = {"pdf", "txt"}
 MAX_FILENAME_LENGTH = 200
 
 
-def _cleanup_snapshot(file: File) -> dict | None:
-    existing = file.pending_cleanup or {}
-    output_refs = [
-        ref for ref in [*(existing.get("output_refs") or []), file.output_ref]
-        if ref and not ref.startswith("workspace_")
-    ]
-    tables = [*(existing.get("extracted_tables") or []), *(file.extracted_tables or [])]
-    if not (file.output_ref or file.extracted_tables or existing):
-        return None
-    return {
-        "output_refs": sorted(set(output_refs)),
-        "extracted_tables": [{"output_ref": t.get("output_ref")} for t in tables if t.get("output_ref")],
-        "vectors": True,
-    }
-
-
-def _columns_snapshot(file: File) -> dict | None:
-    snapshot: dict = {}
-    if file.columns:
-        snapshot[file.id] = list(file.columns)
-    for table in file.extracted_tables or []:
-        columns = table.get("columns")
-        if table.get("file_id") and isinstance(columns, list):
-            snapshot[table["file_id"]] = [str(c) for c in columns]
-    return snapshot or None
-
-
 def _replacement_allowed(current_type: str, new_type: str) -> bool:
     if current_type in TABULAR_TYPES:
         return new_type == current_type
     if current_type in DOCUMENT_TYPES:
         return new_type in DOCUMENT_TYPES
     return new_type == current_type
-
-
-def _reingest_update(file: File) -> dict:
-    update = dict(_INGESTION_RESET_FIELDS)
-    update.update({
-        "status": "processing",
-        "error": None,
-        "warning": None,
-        "pending_cleanup": _cleanup_snapshot(file),
-        "previous_columns": _columns_snapshot(file) or file.previous_columns,
-    })
-    return update
 
 
 def _out(f: File) -> FileOut:
@@ -154,21 +136,62 @@ def _out(f: File) -> FileOut:
         pages_done=f.pages_done,
         pages_total=f.pages_total,
         source_url=f.source_url,
+        source_type=f.source_type,
+        last_synced_at=f.last_synced_at.isoformat() if f.last_synced_at else None,
+        sync_status=f.sync_status,
+        sync_error=f.sync_error,
         warning=f.warning,
         replacing=f.replace_backup is not None,
     )
 
 
-_INGESTION_RESET_FIELDS = {
-    "output_ref": None,
-    "schema_summary": None,
-    "row_count": None,
-    "page_count": None,
-    "columns": None,
-    "extracted_tables": [],
-    "pages_done": None,
-    "pages_total": None,
-}
+XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+@router.post("/workspaces/{workspace_id}/files/google-sheet", response_model=FileOut)
+async def connect_google_sheet(
+    workspace_id: str, body: ConnectGoogleSheetRequest, user: User = Depends(get_current_user)
+):
+    await get_owned_workspace(workspace_id, user)
+
+    try:
+        fetched = await asyncio.to_thread(fetch_google_sheet, body.url, body.filename)
+    except GoogleSheetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    file_id = new_file_id()
+    storage_key = build_google_sheet_key(workspace_id, file_id, fetched.filename, fetched.sha256[:12])
+
+    await asyncio.to_thread(
+        get_s3_client().put_object,
+        Bucket=get_bucket_name(),
+        Key=storage_key,
+        Body=fetched.data,
+        ContentType=XLSX_CONTENT_TYPE,
+    )
+
+    file = File(
+        id=file_id,
+        workspace_id=workspace_id,
+        filename=fetched.filename,
+        file_type="xlsx",
+        storage_key=storage_key,
+        size_bytes=len(fetched.data),
+        status="processing",
+        source_url=body.url.strip(),
+        source_type="google_sheet",
+        source_hash=fetched.sha256,
+        last_synced_at=utcnow(),
+        sync_status="idle",
+        sync_error=None,
+    )
+    await get_db()[FILES].insert_one(file.to_mongo())
+    await invalidate_file_catalog(workspace_id)
+    await mark_auto_sync_checked(file.id)
+
+    pool = await get_arq_pool()
+    await pool.enqueue_job("run_ingestion", file_id=file.id, requested_at=now_iso())
+    return _out(file)
 
 
 @router.post("/workspaces/{workspace_id}/files/presign", response_model=PresignResponse)
@@ -356,7 +379,7 @@ async def replace_file_confirm(file_id: str, user: User = Depends(get_current_us
         except Exception:
             pass
 
-    update = _reingest_update(file)
+    update = build_reingest_update(file)
     update.update({"previous_storage_key": None, "replace_backup": None})
     await get_db()[FILES].update_one({"_id": file.id}, {"$set": update})
     await invalidate_file_catalog(file.workspace_id)
@@ -387,7 +410,7 @@ async def patch_csv_file(file_id: str, body: PatchCsvRequest, user: User = Depen
         Bucket=get_bucket_name(), Key=file.storage_key, Body=data, ContentType="text/csv",
     )
 
-    update = _reingest_update(file)
+    update = build_reingest_update(file)
     update["size_bytes"] = len(data)
     await get_db()[FILES].update_one({"_id": file.id}, {"$set": update})
     await invalidate_file_catalog(file.workspace_id)
@@ -577,12 +600,30 @@ async def retry_file(file_id: str, user: User = Depends(get_current_user)):
     file = await get_owned_file(file_id, user)
     if file.status != "failed":
         raise HTTPException(status_code=400, detail="Only files that failed to process can be retried.")
-    update = _reingest_update(file)
+    update = build_reingest_update(file)
     await get_db()[FILES].update_one({"_id": file.id}, {"$set": update})
     for key, value in update.items():
         setattr(file, key, value)
     pool = await get_arq_pool()
     await pool.enqueue_job("run_ingestion", file_id=file.id, requested_at=now_iso())
+    return _out(file)
+
+
+@router.post("/files/{file_id}/refresh", response_model=FileOut)
+async def refresh_google_sheet_file(file_id: str, user: User = Depends(get_current_user)):
+    file = await get_owned_file(file_id, user)
+    if not is_google_sheet_file(file) or not file.source_url:
+        raise HTTPException(status_code=400, detail="Only connected Google Sheets can be manually refreshed.")
+    if file.status == "processing" or file.sync_status == "syncing":
+        raise HTTPException(status_code=409, detail="This Google Sheet is already refreshing.")
+    try:
+        await trigger_manual_refresh(file)
+    except ManualRefreshRateLimited as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
     return _out(file)
 
 
@@ -592,7 +633,12 @@ async def list_files(workspace_id: str, user: User = Depends(get_current_user)):
     db = get_db()
     cursor = db[FILES].find({"workspace_id": workspace_id}).sort("uploaded_at", 1)
     docs = await cursor.to_list(length=500)
-    return [_out(File.from_mongo(d)) for d in docs]
+    files = [File.from_mongo(d) for d in docs]
+    queued_ids = set(await schedule_auto_sync_for_files(files))
+    for f in files:
+        if f.id in queued_ids:
+            f.sync_status = "syncing"
+    return [_out(f) for f in files]
 
 
 @router.delete("/files/{file_id}")
@@ -605,7 +651,7 @@ async def delete_file(file_id: str, user: User = Depends(get_current_user)):
         except Exception:
             pass
 
-    cleanup = _cleanup_snapshot(file)
+    cleanup = cleanup_snapshot(file)
     await get_db()[FILES].delete_one({"_id": file.id})
     await invalidate_file_catalog(file.workspace_id)
     if cleanup:

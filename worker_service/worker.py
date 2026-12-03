@@ -9,6 +9,7 @@ from arq.worker import func as arq_func
 from worker_service import engine_bootstrap
 from worker_service.tasks.dashboard_refresh import refresh_dashboard
 from worker_service.tasks.database_connections import purge_expired_database_credentials
+from worker_service.tasks.google_sheets import sync_google_sheet
 from worker_service.tasks.ingestion import purge_file_artifacts, run_ingestion
 from worker_service.tasks.investigation import run_investigation, summarize_agent_turn, update_chat_memory
 from worker_service.tasks.reconciliation import reconcile_stuck_investigations
@@ -121,6 +122,7 @@ async def on_shutdown(ctx):
 class WorkerSettings:
     functions = [
         run_ingestion,
+        sync_google_sheet,
         purge_file_artifacts,
         run_investigation,
         refresh_dashboard,

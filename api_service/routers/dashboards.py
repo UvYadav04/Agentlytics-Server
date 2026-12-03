@@ -11,6 +11,11 @@ from api_service.deps import get_current_user, get_owned_file, get_owned_workspa
 from shared import usage
 from shared.db import get_db
 from shared.external_db.time_window import validate_window
+from shared.google_sheets import (
+    ManualRefreshRateLimited,
+    schedule_auto_sync_for_file_ids,
+    trigger_manual_refresh,
+)
 from shared.job_timing import now_iso
 from shared.live_dashboards import load_live_data, window_label
 from shared.models.base import utcnow
@@ -21,6 +26,8 @@ from shared.models.dashboard_share import COLLECTION as DASHBOARD_SHARES
 from shared.models.dashboard_share import DashboardShare
 from shared.models.database_connection import COLLECTION as DATABASE_CONNECTIONS
 from shared.models.database_connection import DatabaseConnection, as_aware
+from shared.models.file import COLLECTION as FILES
+from shared.models.file import File
 from shared.models.user import COLLECTION as USERS
 from shared.models.user import User
 from shared.models.workspace import COLLECTION as WORKSPACES
@@ -318,6 +325,8 @@ async def list_dashboards(workspace_id: str, user: User = Depends(get_current_us
 @router.get("/dashboards/{dashboard_id}", response_model=DashboardDetailOut)
 async def get_dashboard(dashboard_id: str, user: User = Depends(get_current_user)):
     dashboard = await _get_owned_dashboard(dashboard_id, user)
+    if dashboard.file_ids:
+        await schedule_auto_sync_for_file_ids(dashboard.file_ids)
     live_charts = [_live_chart_out(c, include_query=True) for c in dashboard.charts] if dashboard.is_live_database else []
     return DashboardDetailOut(
         **_out(dashboard).model_dump(),
@@ -390,6 +399,21 @@ async def refresh_dashboard(dashboard_id: str, user: User = Depends(get_current_
         )
     if not dashboard.real_time:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "This dashboard isn't real-time - nothing to refresh")
+
+    if dashboard.file_ids:
+        sheet_docs = await get_db()[FILES].find(
+            {"_id": {"$in": dashboard.file_ids}, "source_type": "google_sheet"}
+        ).to_list(length=len(dashboard.file_ids))
+        for sdoc in sheet_docs:
+            sheet_file = File.from_mongo(sdoc)
+            if sheet_file.status in ("processing", "cancelled") or sheet_file.sync_status == "syncing":
+                continue
+            try:
+                await trigger_manual_refresh(sheet_file)
+            except ManualRefreshRateLimited:
+                pass
+            except Exception:
+                logger.warning("refresh_dashboard: failed to trigger sheet sync for %s", sheet_file.id, exc_info=True)
 
     pool = await get_arq_pool()
     job = await pool.enqueue_job("refresh_dashboard", dashboard_id=dashboard.id, requested_at=request_received_at)

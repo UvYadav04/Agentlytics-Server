@@ -60,6 +60,10 @@ def build_upload_key(workspace_id: str, file_id: str, filename: str) -> str:
     return f"workspaces/{workspace_id}/uploads/{file_id}/{filename}"
 
 
+def build_google_sheet_key(workspace_id: str, file_id: str, filename: str, version_tag: str) -> str:
+    return f"workspaces/{workspace_id}/uploads/{file_id}/{version_tag}_{filename}"
+
+
 def build_chart_key(workspace_id: str, chart_id: str) -> str:
     return f"workspaces/{workspace_id}/charts/{chart_id}.html"
 
