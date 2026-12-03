@@ -182,7 +182,7 @@ async def presign_upload(
     if not is_supported_upload_extension(ext):
         raise HTTPException(
             status_code=415,
-            detail=f".{ext} files aren't supported. CSV, XLSX, PDF, and TXT files can be uploaded.",
+            detail=f".{ext} files aren't supported. CSV, XLSX, JSON, PDF, and TXT files can be uploaded.",
         )
 
     limit = max_size_bytes(ext)
@@ -286,11 +286,11 @@ async def replace_file_presign(
     if not is_supported_upload_extension(ext):
         raise HTTPException(
             status_code=415,
-            detail=f".{ext} files aren't supported. CSV, XLSX, PDF, and TXT files can be uploaded.",
+            detail=f".{ext} files aren't supported. CSV, XLSX, JSON, PDF, and TXT files can be uploaded.",
         )
     current_type = (file.replace_backup or {}).get("file_type") or file.file_type
     if not _replacement_allowed(current_type, ext):
-        allowed = f".{current_type}" if current_type in TABULAR_TYPES else ".pdf or .txt"
+        allowed = f".{current_type}" if current_type in (TABULAR_TYPES | {"json"}) else ".pdf or .txt"
         raise HTTPException(
             status_code=400,
             detail=f"A .{current_type} file can only be replaced with a {allowed} file, so charts and dashboards built on it keep working.",
@@ -453,7 +453,7 @@ async def download_file(file_id: str, user: User = Depends(get_current_user)):
     return DownloadResponse(url=presign_get(file.storage_key, expires_in=300, download_name=file.filename))
 
 
-VIEW_KINDS = {"csv": "table", "xlsx": "table", "pdf": "pdf", "txt": "text"}
+VIEW_KINDS = {"csv": "table", "xlsx": "table", "pdf": "pdf", "txt": "text", "json": "text"}
 VIEW_CONTENT_TYPES = {"pdf": "application/pdf", "txt": "text/plain; charset=utf-8"}
 MAX_RAW_VIEW_BYTES = 30 * 1024 * 1024
 
@@ -553,8 +553,8 @@ async def view_file_text(
     file_id: str, offset: int = Query(0, ge=0), user: User = Depends(get_current_user),
 ):
     file = await _viewable_file(file_id, user)
-    if file.file_type != "txt":
-        raise HTTPException(status_code=400, detail="Only text files have a text view.")
+    if file.file_type not in ("txt", "json"):
+        raise HTTPException(status_code=400, detail="Only text and JSON files have a text view.")
     return TextChunk(**await _preview(file_preview.text_chunk, file.storage_key, offset))
 
 

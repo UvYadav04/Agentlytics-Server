@@ -28,6 +28,16 @@
     "analyze csv data"
   ],
 
+  "json": [
+    "analyze json file",
+    "query json data",
+    "inspect json schema",
+    "filter json records",
+    "unnest json array",
+    "summarize json payload",
+    "aggregate json objects"
+  ],
+
   "document": [
     "summarize document",
     "analyze pdf",

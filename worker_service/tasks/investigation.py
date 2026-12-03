@@ -12,14 +12,20 @@ from worker_service import engine_bootstrap  # noqa: F401
 
 from analyzerEngine.agents.database.agent import DatabaseAgent
 from analyzerEngine.agents.document.agent import DocumentAgent
+from analyzerEngine.agents.json.agent import JsonAgent
 from analyzerEngine.agents.orchestrator.agent import InvestigationCancelled, OrchestratorAgent
 from analyzerEngine.agents.tabular.agent import TabularAgent
-from analyzerEngine.agents.thread_context import database_findings_artifacts, format_database_executed
+from analyzerEngine.agents.thread_context import (
+    database_findings_artifacts,
+    format_database_executed,
+    format_json_executed,
+)
 from analyzerEngine.ingestion.storage.local_store import LocalParquetStore
 from analyzerEngine.llm_provider.errors import classify_llm_error
-from analyzerEngine.sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path
+from analyzerEngine.sandbox.path_resolver import InvalidArtifactIdError, get_json_path, get_parquet_path
 from analyzerEngine.tools.database.connection_manager import ConnectionManager
 from analyzerEngine.tools.document.metadata import build_document_metadata_brief
+from analyzerEngine.tools.json.models import FileRef as JsonFileRef
 from analyzerEngine.tools.orchestrator.file_catalog import FileCatalog, is_tabular_output_ref, table_catalog_entry
 from analyzerEngine.tools.orchestrator.memory import LongTermMemory
 from analyzerEngine.tools.orchestrator.models import (
@@ -87,11 +93,12 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _artifact_exists(storage: LocalParquetStore, workspace_id: str, file_id: str) -> bool:
+def _artifact_exists(storage: LocalParquetStore, workspace_id: str, file_id: str, file_type: str | None = None) -> bool:
     if not file_id:
         return False
+    resolver = get_json_path if file_type == "json" else get_parquet_path
     try:
-        path = get_parquet_path(storage.root_dir, workspace_id, file_id)
+        path = resolver(storage.root_dir, workspace_id, file_id)
     except InvalidArtifactIdError:
         return False
     return storage.exists(path)
@@ -158,26 +165,32 @@ async def _build_catalog(db, workspace_id: str, storage: LocalParquetStore) -> t
     t0 = time.perf_counter()
     docs = await db[FILES].find({"workspace_id": workspace_id, "status": "ready"}).to_list(length=None)
 
-    refs_to_check: set[str] = set()
+    refs_to_check: dict[tuple[str, str], str | None] = {}
     for doc in docs:
         output_ref = doc.get("output_ref") or ""
+        ftype = doc.get("file_type")
         if is_tabular_output_ref(output_ref):
-            refs_to_check.add(output_ref)
+            refs_to_check[(output_ref, "json" if ftype == "json" else "parquet")] = ftype
         for table in doc.get("extracted_tables") or []:
-            refs_to_check.add(table.get("output_ref") or "")
+            tref = table.get("output_ref") or ""
+            if tref:
+                refs_to_check[(tref, "parquet")] = "table"
 
+    check_keys = list(refs_to_check.keys())
     existence_results = await asyncio.gather(
-        *(asyncio.to_thread(_artifact_exists, storage, workspace_id, ref) for ref in refs_to_check)
+        *(asyncio.to_thread(_artifact_exists, storage, workspace_id, ref, kind) for ref, kind in check_keys)
     )
-    exists_by_ref = dict(zip(refs_to_check, existence_results))
+    exists_by_ref = dict(zip(check_keys, existence_results))
     logger.debug(
         "_build_catalog: checked %d file(s) on disk in %.1fms (workspace=%s)",
-        len(refs_to_check), (time.perf_counter() - t0) * 1000, workspace_id,
+        len(check_keys), (time.perf_counter() - t0) * 1000, workspace_id,
     )
 
     for doc in docs:
         output_ref = doc.get("output_ref") or ""
-        if is_tabular_output_ref(output_ref) and not exists_by_ref.get(output_ref, False):
+        ftype = doc.get("file_type")
+        ref_kind = "json" if ftype == "json" else "parquet"
+        if is_tabular_output_ref(output_ref) and not exists_by_ref.get((output_ref, ref_kind), False):
             stale_ids.append(doc["_id"])
             skipped_filenames.append(doc["filename"])
             continue
@@ -185,7 +198,7 @@ async def _build_catalog(db, workspace_id: str, storage: LocalParquetStore) -> t
         table_entries = []
         tables_ok = True
         for table in doc.get("extracted_tables") or []:
-            if not exists_by_ref.get(table.get("output_ref") or "", False):
+            if not exists_by_ref.get((table.get("output_ref") or "", "parquet"), False):
                 tables_ok = False
                 break
             table_entries.append(table_catalog_entry(
@@ -1010,7 +1023,12 @@ def _resolve_orchestrator_agent(orchestrator) -> str:
 
 def _select_direct_route_files(catalog: FileCatalog, mentioned_file_ids: list, kind: str) -> list | None:
     if kind == "tabular":
-        eligible = [e for e in catalog.browsable() if is_tabular_output_ref(e.output_ref)]
+        eligible = [
+            e for e in catalog.browsable()
+            if is_tabular_output_ref(e.output_ref) and e.file_type != "json"
+        ]
+    elif kind == "json":
+        eligible = [e for e in catalog.browsable() if e.file_type == "json"]
     else:
         eligible = [e for e in catalog.browsable() if e.file_type in ("pdf", "txt")]
 
@@ -1089,6 +1107,58 @@ async def _run_tabular_direct(
         final_answer=findings.summary, chart_paths=result_collector.chart_paths,
         artifacts=result_collector.artifacts, files_used=result_collector.files_used,
         open_questions=[], follow_up_questions=findings.follow_up_questions,
+    )
+
+
+async def _run_json_direct(
+    catalog: FileCatalog, storage: LocalParquetStore, chat_id: str,
+    workspace_id: str, query: str, mentioned_file_ids: list, on_event, result_collector: FinalResultCollector,
+    thread_context: dict | None = None, cancel_check=None, ask_user=None,
+    constraints: dict | None = None, visualization_service=None, table_service=None, file_service=None,
+    on_agent_complete=None,
+) -> OrchestratorResult | None:
+    entries = _select_direct_route_files(catalog, mentioned_file_ids, "json")
+    if entries is None:
+        return None
+
+    assigned_files = [JsonFileRef(file_id=e.file_id, filename=e.filename) for e in entries]
+    agent = JsonAgent(
+        assigned_files,
+        storage=storage,
+        workspace_id=workspace_id,
+        chat_id=chat_id,
+        direct_route=True,
+        reports_dir=engine_bootstrap.REPORTS_ROOT,
+        visualization_service=visualization_service,
+        table_service=table_service,
+        file_service=file_service,
+    )
+    findings = await agent.run(
+        query,
+        constraints=constraints or {},
+        on_event=on_event,
+        thread_context=thread_context,
+        cancel_check=cancel_check,
+        ask_user=ask_user,
+    )
+    files_used = [e.file_id for e in entries]
+    if on_agent_complete is not None:
+        on_agent_complete(
+            "json",
+            query,
+            findings.summary,
+            files_used,
+            _tabular_findings_artifacts(findings),
+            executed=format_json_executed(getattr(findings, "query_results", None)),
+        )
+    result_collector.add_json_findings(findings, "invoke_json_agent", files_used)
+    return OrchestratorResult(
+        final_answer=findings.summary,
+        chart_paths=result_collector.chart_paths,
+        artifacts=result_collector.artifacts,
+        files_used=result_collector.files_used,
+        open_questions=[],
+        follow_up_questions=findings.follow_up_questions,
     )
 
 
@@ -1264,12 +1334,18 @@ async def run_investigation(
     if intent_router.is_enabled() and retry["retry_mode"] not in ORCHESTRATOR_ONLY_MODES and route != "orchestrator":
         if route == "database" and database_connections:
             direct_route = "database"
+        elif route == "json":
+            direct_route = "json"
         elif route == "document":
             direct_route = "document"
         elif route == "tabular":
-            if not database_connections:
+            has_non_json_tabular = _select_direct_route_files(catalog, mentioned_file_ids, "tabular") is not None
+            has_json_target = _select_direct_route_files(catalog, mentioned_file_ids, "json") is not None
+            if has_non_json_tabular and not database_connections:
                 direct_route = "tabular"
-            elif not catalog.browsable() and not mentioned_file_ids:
+            elif has_json_target and not has_non_json_tabular and not database_connections:
+                direct_route = "json"
+            elif not catalog.browsable() and not mentioned_file_ids and database_connections:
                 direct_route = "database"
         elif not catalog.browsable() and database_connections and not mentioned_file_ids:
             direct_route = "database"
@@ -1391,6 +1467,21 @@ async def run_investigation(
                 if result is None:
                     logger.info(
                         "investigation %s: tabular direct-route unsafe (no unambiguous file "
+                        "selection) - falling back to the Orchestrator", investigation_id,
+                    )
+            elif direct_route == "json":
+                result = await _run_json_direct(
+                    catalog, storage, chat_id, workspace_id, query,
+                    mentioned_file_ids, on_event, result_collector, ctx_thread_context,
+                    cancel_check, ask_user, constraints,
+                    visualization_service=visualization_service,
+                    table_service=table_service,
+                    file_service=file_service,
+                    on_agent_complete=on_agent_complete,
+                )
+                if result is None:
+                    logger.info(
+                        "investigation %s: json direct-route unsafe (no unambiguous file "
                         "selection) - falling back to the Orchestrator", investigation_id,
                     )
             elif direct_route == "document":

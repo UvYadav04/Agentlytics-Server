@@ -566,7 +566,7 @@ async def send_message(chat_id: str, body: SendMessageRequest, user: User = Depe
             )
             has_files = files_doc is not None or connection_doc is not None
             is_first_message = prior_message_count == 0 and chat.title == DEFAULT_CHAT_TITLE
-            route = route_result.intent if route_result.intent in ("tabular", "document", "database", "orchestrator") else None
+            route = route_result.intent if route_result.intent in ("tabular", "json", "document", "database", "orchestrator") else None
 
             if route_result.intent == "greeting":
                 light_route = "greeting"
@@ -788,7 +788,7 @@ async def retry_message(message_id: str, body: RetryMessageRequest, user: User =
         route_result = await asyncio.to_thread(
             route_query_intent_fast, question.content, history=history_lines, file_ids=file_ids,
         )
-        route = route_result.intent if route_result.intent in ("tabular", "document", "database") else None
+        route = route_result.intent if route_result.intent in ("tabular", "json", "document", "database") else None
     else:
         route = "orchestrator"
 

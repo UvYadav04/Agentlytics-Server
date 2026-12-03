@@ -40,4 +40,5 @@ traces/
 scripts/
 data/
 tests/
+json_eval/
 secrets/

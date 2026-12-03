@@ -7,7 +7,12 @@ import tempfile
 
 from worker_service import engine_bootstrap
 from analyzerEngine.ingestion.manager import IngestionManager
-from analyzerEngine.sandbox.path_resolver import InvalidArtifactIdError, get_parquet_path
+from analyzerEngine.sandbox.path_resolver import (
+    InvalidArtifactIdError,
+    get_json_manifest_path,
+    get_json_path,
+    get_parquet_path,
+)
 
 from shared.db import get_db
 from shared.job_timing import log_job_finished, log_job_picked_up, now_iso
@@ -51,13 +56,27 @@ def _delete_parquet_output(storage, workspace_id: str, artifact_id: str | None) 
     if not artifact_id:
         return
     try:
-        path = get_parquet_path(storage.root_dir, workspace_id, artifact_id)
-    except InvalidArtifactIdError:
-        return
-    try:
-        storage.delete(path)
+        manifest_path = get_json_manifest_path(storage.root_dir, workspace_id, artifact_id)
+        if os.path.isfile(manifest_path):
+            import json as _json
+            manifest = _json.loads(open(manifest_path, encoding="utf-8").read())
+            for tbl in manifest.get("tables") or []:
+                pq_path = tbl.get("parquet_path")
+                if pq_path:
+                    storage.delete(pq_path)
+            storage.delete(manifest_path)
     except Exception:
-        logger.exception("rollback: failed to delete parquet output %s", path)
+        logger.exception("rollback: failed to delete preprocessed jsonflux outputs for %s", artifact_id)
+
+    for resolver in (get_parquet_path, get_json_path):
+        try:
+            path = resolver(storage.root_dir, workspace_id, artifact_id)
+        except InvalidArtifactIdError:
+            continue
+        try:
+            storage.delete(path)
+        except Exception:
+            logger.exception("rollback: failed to delete stored output %s", path)
 
 
 async def _clear_vectors(vector_store, file_id: str) -> None:
@@ -157,7 +176,7 @@ async def _rollback_batch_siblings(ctx, db, file: File) -> list[str]:
         except Exception:
             logger.exception("rollback: failed to clear vector store entries for file %s", sibling.id)
 
-        if sibling.file_type in ("csv", "xlsx"):
+        if sibling.file_type in ("csv", "xlsx", "json"):
             _delete_parquet_output(storage, sibling.workspace_id, sibling.output_ref)
         for table in sibling.extracted_tables or []:
             _delete_parquet_output(storage, sibling.workspace_id, table.get("output_ref"))

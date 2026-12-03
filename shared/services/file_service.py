@@ -153,6 +153,15 @@ class FileSystemService:
                 df = pd.read_parquet(parquet_path)
                 return df.to_string(max_rows=50)
 
+        json_path = os.path.join(self.storage_root, workspace_id, f"{file_id}.json")
+        if os.path.isfile(json_path):
+            if mode == "bytes":
+                with open(json_path, "rb") as f:
+                    return f.read()
+            elif mode == "text":
+                with open(json_path, "r", encoding="utf-8", errors="replace") as f:
+                    return f.read()
+
         # Fallback to S3 object if storage_key is present on the entry
         entry = self.get_by_id(file_id)
         if entry and entry.storage_key:
@@ -182,6 +191,10 @@ class FileSystemService:
             return False
         parquet_path = os.path.join(self.storage_root, workspace_id, f"{file_id}.parquet")
         if os.path.isfile(parquet_path):
+            return True
+        json_manifest = os.path.join(self.storage_root, workspace_id, f"{file_id}.jsonflux.json")
+        json_path = os.path.join(self.storage_root, workspace_id, f"{file_id}.json")
+        if os.path.isfile(json_manifest) or os.path.isfile(json_path):
             return True
         entry = self._entries[file_id]
         return bool(entry.storage_key)

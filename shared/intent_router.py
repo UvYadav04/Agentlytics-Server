@@ -297,11 +297,10 @@ def _finish(
     file_ids: list[str] | None = None,
 ) -> RouteResult:
     # 1. Deliverable exports override -> orchestrator
-    if result.intent in ("tabular", "document", "database") and wants_generated_deliverable(result.query):
+    if result.intent in ("tabular", "json", "document", "database") and wants_generated_deliverable(result.query):
         logger.info(
             "intent_router: query=%r overriding intent %s -> orchestrator (query asks for a "
-            "generated file/export - tabular/document/database direct routes have no generate_csv/"
-            "generate_report tool)",
+            "generated file/export - direct routes have no generate_csv/generate_report tool)",
             result.query, result.intent,
         )
         result.intent = "orchestrator"
@@ -310,7 +309,15 @@ def _finish(
     if result.intent == "database" and not has_db_keywords(result.query):
         if has_file_context(result.query, file_ids):
             is_spreadsheet = bool(re.search(r"\.(?:csv|xlsx|xls|parquet)\b", result.query, re.IGNORECASE))
-            override_intent = "tabular" if (is_spreadsheet and not wants_generated_deliverable(result.query)) else "orchestrator"
+            is_json_file = bool(re.search(r"\.json\b", result.query, re.IGNORECASE))
+            if wants_generated_deliverable(result.query):
+                override_intent = "orchestrator"
+            elif is_json_file:
+                override_intent = "json"
+            elif is_spreadsheet:
+                override_intent = "tabular"
+            else:
+                override_intent = "orchestrator"
             logger.info(
                 "intent_router: query=%r overriding intent database -> %s (file context detected without explicit database keywords)",
                 result.query, override_intent,
@@ -318,8 +325,12 @@ def _finish(
             result.intent = override_intent
         elif history:
             recent_agent = extract_last_agent(history)
-            if recent_agent in ("document", "tabular"):
-                override_intent = "tabular" if (recent_agent == "tabular" and not wants_generated_deliverable(result.query)) else "orchestrator"
+            if recent_agent in ("document", "tabular", "json"):
+                override_intent = (
+                    recent_agent
+                    if (recent_agent in ("tabular", "json") and not wants_generated_deliverable(result.query))
+                    else "orchestrator"
+                )
                 logger.info(
                     "intent_router: query=%r overriding intent database -> %s (recent turn handled by %s without explicit database keywords)",
                     result.query, override_intent, recent_agent,

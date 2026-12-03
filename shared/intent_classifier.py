@@ -30,12 +30,12 @@ _CACHE_TTL_SECONDS = 86400
 
 _DISABLE_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
 
-CANDIDATE_LABELS = ["greeting", "tabular", "document", "database", "orchestrator"]
+CANDIDATE_LABELS = ["greeting", "tabular", "json", "document", "database", "orchestrator"]
 
 _SYSTEM_PROMPT = """
 You are an intent classifier for a data analysis platform.
 
-Classify the user request into EXACTLY ONE category: "greeting", "tabular", "document", "database", or "orchestrator".
+Classify the user request into EXACTLY ONE category: "greeting", "tabular", "json", "document", "database", or "orchestrator".
 
 Categories & Guidelines:
 
@@ -50,6 +50,12 @@ Categories & Guidelines:
 - Rule: Use when analysis or math is requested on uploaded spreadsheet/tabular files.
 - Example: "What is the correlation between marketing spend and customer acquisition in the sales sheet?"
   Output: {"intent": "tabular", "reasoning": "Requires statistical correlation analysis across numerical spreadsheet columns.", "response": "", "confidence": 0.98}
+
+2b. json
+- Queries inspecting, filtering, unnesting, or aggregating uploaded JSON files (.json).
+- Rule: Use when the user references a .json file or asks to analyze JSON payloads/records.
+- Example: "Find the top 5 customers by total spend in orders.json"
+  Output: {"intent": "json", "reasoning": "Query targets an uploaded JSON dataset.", "response": "", "confidence": 0.98}
 
 3. document
 - Queries seeking information, summaries, or facts that exist inside unstructured text or PDF documents (e.g., policies, handbooks, contracts, agreements, compliance guidelines) where no database queries or spreadsheet computation is required.
