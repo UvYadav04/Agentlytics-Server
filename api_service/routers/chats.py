@@ -17,7 +17,6 @@ from shared.models.chat import DEFAULT_TITLE as DEFAULT_CHAT_TITLE
 from shared.models.chat import Chat
 from shared.models.database_connection import COLLECTION as DATABASE_CONNECTIONS
 from shared.models.file import COLLECTION as FILES
-from shared.models.file import File
 from shared.models.investigation import COLLECTION as INVESTIGATIONS
 from shared.models.investigation import Investigation
 from shared.models.message import COLLECTION as MESSAGES
@@ -42,10 +41,9 @@ from shared.chat_summary import generate_chat_summary
 from api_service.light_investigation import schedule_light_response
 from shared.admin import is_admin_email
 from shared.job_timing import now_iso
-from shared.workspace_cache import invalidate_file_catalog
 from shared.models.base import utcnow
 from shared.redis_client import get_arq_pool, get_redis, investigation_answer_key, investigation_channel
-from shared.storage import delete_object, presign_get
+from shared.storage import presign_get
 
 logger = logging.getLogger("api.chats")
 shadow_logger = logging.getLogger("query_router.shadow")
@@ -297,70 +295,6 @@ async def rename_chat(chat_id: str, body: UpdateChatRequest, user: User = Depend
 async def delete_chat(chat_id: str, user: User = Depends(get_current_user)):
     chat = await get_owned_chat(chat_id, user)
     db = get_db()
-
-    message_docs = await db[MESSAGES].find({"chat_id": chat_id}, {"_id": 1}).to_list(length=5000)
-    message_ids = [d["_id"] for d in message_docs]
-
-    chart_docs = (
-        await db[CHARTS].find({"message_id": {"$in": message_ids}}).to_list(length=5000)
-        if message_ids else []
-    )
-    for doc in chart_docs:
-        try:
-            delete_object(Chart.from_mongo(doc).storage_key)
-        except Exception:
-            pass
-    if chart_docs:
-        await db[CHARTS].delete_many({"_id": {"$in": [d["_id"] for d in chart_docs]}})
-
-    report_docs = (
-        await db[REPORTS].find({"message_id": {"$in": message_ids}}).to_list(length=5000)
-        if message_ids else []
-    )
-    for doc in report_docs:
-        report = Report.from_mongo(doc)
-        if report.storage_key:
-            try:
-                delete_object(report.storage_key)
-            except Exception:
-                pass
-    if report_docs:
-        await db[REPORTS].delete_many({"_id": {"$in": [d["_id"] for d in report_docs]}})
-
-    candidate_file_ids = set(chat.files_used) | set(chat.files_created)
-    if candidate_file_ids:
-        other_chats = await db[CHATS].find(
-            {
-                "workspace_id": chat.workspace_id,
-                "_id": {"$ne": chat.id},
-                "$or": [
-                    {"files_used": {"$in": list(candidate_file_ids)}},
-                    {"files_created": {"$in": list(candidate_file_ids)}},
-                ],
-            },
-            {"files_used": 1, "files_created": 1},
-        ).to_list(length=5000)
-        still_referenced: set = set()
-        for doc in other_chats:
-            still_referenced.update(doc.get("files_used", []))
-            still_referenced.update(doc.get("files_created", []))
-        orphaned_file_ids = candidate_file_ids - still_referenced
-
-        if orphaned_file_ids:
-            file_docs = await db[FILES].find({"_id": {"$in": list(orphaned_file_ids)}}).to_list(length=5000)
-            for doc in file_docs:
-                file = File.from_mongo(doc)
-                try:
-                    delete_object(file.storage_key)
-                except Exception:
-                    pass
-                if file.output_ref:
-                    try:
-                        delete_object(file.output_ref)
-                    except Exception:
-                        pass
-            await db[FILES].delete_many({"_id": {"$in": list(orphaned_file_ids)}})
-            await invalidate_file_catalog(chat.workspace_id)
 
     await db[INVESTIGATIONS].delete_many({"chat_id": chat_id})
     await db[QUERY_SHADOW_LOGS].delete_many({"chat_id": chat_id})
