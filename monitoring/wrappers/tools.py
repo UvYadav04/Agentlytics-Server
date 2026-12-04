@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import typing
 from typing import Any, Callable, Optional
 
 from monitoring.sanitizer import safe_serialize
@@ -97,7 +98,17 @@ def trace_tool(
                 span.set_output("output", safe_serialize(result))
                 return result
 
-        return async_wrapper if inspect.iscoroutinefunction(fn) else sync_wrapper
+        wrapper = async_wrapper if inspect.iscoroutinefunction(fn) else sync_wrapper
+        # Resolve postponed string annotations (from __future__ import annotations) against fn's globals
+        # so AutoGen FunctionTool schema inspection never fails looking up types in this wrapper module.
+        if any(isinstance(v, str) for v in (getattr(fn, "__annotations__", None) or {}).values()):
+            try:
+                wrapper.__annotations__ = typing.get_type_hints(
+                    fn, globalns=getattr(fn, "__globals__", None), include_extras=True,
+                )
+            except Exception:
+                pass
+        return wrapper
 
     return decorator
 
