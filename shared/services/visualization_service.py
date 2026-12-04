@@ -484,7 +484,7 @@ class VisualizationService:
         else:
             numeric_cols = [c for c in dataframe.columns if pd.api.types.is_numeric_dtype(dataframe[c])]
             label_col = label_column or next((c for c in dataframe.columns if c not in numeric_cols), dataframe.columns[0])
-            val_cols = value_columns or numeric_cols[:5]
+            val_cols = value_columns or ([value_column] if value_column else []) or numeric_cols[:5]
             if not val_cols and numeric_cols:
                 val_cols = [numeric_cols[0]]
             rows = dataframe.head(50)
@@ -519,9 +519,13 @@ class VisualizationService:
             labels, datasets = cls._pivot_datasets(df, time_column, series_column, value_column)
             y_label = value_column
         else:
-            value_cols = spec.get("value_columns") or [
-                c for c in df.columns if c != time_column and pd.api.types.is_numeric_dtype(df[c])
-            ][:5]
+            value_cols = (
+                spec.get("value_columns")
+                or ([value_column] if value_column else [])
+                or [
+                    c for c in df.columns if c != time_column and pd.api.types.is_numeric_dtype(df[c])
+                ][:5]
+            )
             labels = df[time_column].astype(str).tolist()
             datasets = [
                 {"label": col, "data": [cls._safe(v) for v in df[col].tolist()]}

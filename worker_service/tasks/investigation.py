@@ -16,6 +16,7 @@ from analyzerEngine.agents.json.agent import JsonAgent
 from analyzerEngine.agents.orchestrator.agent import InvestigationCancelled, OrchestratorAgent
 from analyzerEngine.agents.tabular.agent import TabularAgent
 from analyzerEngine.agents.thread_context import (
+    collapse_file_refs,
     database_findings_artifacts,
     format_database_executed,
     format_json_executed,
@@ -1095,7 +1096,8 @@ async def _run_tabular_direct(
         query, constraints=constraints or {}, on_event=on_event, thread_context=thread_context,
         cancel_check=cancel_check, ask_user=ask_user,
     )
-    files_used = [e.file_id for e in entries]
+    raw_files = getattr(findings, "files_used", None) or [e.file_id for e in entries]
+    files_used = collapse_file_refs(raw_files)
     if on_agent_complete is not None:
         on_agent_complete(
             "tabular", query, findings.summary, files_used, _tabular_findings_artifacts(findings),
@@ -1178,7 +1180,7 @@ async def _run_document_direct(
         query, constraints=constraints or {}, on_event=on_event, metadata_brief=metadata_brief,
         thread_context=thread_context, cancel_check=cancel_check, ask_user=ask_user,
     )
-    files_used = [e.file_id for e in entries]
+    files_used = getattr(findings, "files_used", None) or [e.file_id for e in entries]
     if on_agent_complete is not None:
         doc_artifacts = [
             {"id": ref, "kind": "table", "title": ""}
