@@ -11,7 +11,12 @@ from worker_service.tasks.dashboard_refresh import refresh_dashboard
 from worker_service.tasks.database_connections import purge_expired_database_credentials
 from worker_service.tasks.google_sheets import sync_google_sheet
 from worker_service.tasks.ingestion import purge_file_artifacts, run_ingestion
-from worker_service.tasks.investigation import run_investigation, summarize_agent_turn, update_chat_memory
+from worker_service.tasks.investigation import (
+    cleanup_staged_artifacts,
+    run_investigation,
+    summarize_agent_turn,
+    update_chat_memory,
+)
 from worker_service.tasks.reconciliation import reconcile_stuck_investigations
 
 from analyzerEngine.ingestion.storage.local_store import LocalParquetStore
@@ -128,6 +133,7 @@ class WorkerSettings:
         refresh_dashboard,
         arq_func(update_chat_memory, max_tries=5),
         arq_func(summarize_agent_turn, max_tries=5),
+        arq_func(cleanup_staged_artifacts, max_tries=3),
     ]
     cron_jobs = [
         cron(reconcile_stuck_investigations, minute=set(range(0, 60, 5)), timeout=300),

@@ -154,6 +154,10 @@ class TableArtifactService:
         df.to_csv(csv_path, index=False)
         return csv_path
 
+    def staged_ids(self) -> list[str]:
+        """Return all staged artifact IDs tracked in this instance."""
+        return list(self._staged_tables.keys())
+
     def clear(self) -> None:
         """Clear in-memory registry of staged tables."""
         self._staged_tables.clear()

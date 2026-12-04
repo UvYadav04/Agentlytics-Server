@@ -467,14 +467,69 @@ def _build_turn_artifacts(
             title = spec.get("title") or ""
         items.append({"id": did, "kind": "dashboard", "title": title})
 
-    for art in getattr(result, "artifacts", None) or []:
-        if isinstance(art, dict) and art.get("type") == "table":
-            ref = art.get("ref")
-            if ref and ref not in seen:
-                seen.add(ref)
-                items.append({"id": ref, "kind": "table", "title": ""})
-
     return items
+
+
+async def cleanup_staged_artifacts(
+    ctx,
+    workspace_id: str,
+    file_ids: list[str],
+    requested_at: str | None = None,
+) -> None:
+    """Background ARQ job: delete ephemeral staged Parquet files created during an investigation."""
+    picked_up_at = log_job_picked_up(
+        logger, ctx, "cleanup_staged_artifacts", requested_at=requested_at, workspace_id=workspace_id,
+    )
+    storage = ctx["storage"]
+    cleaned = 0
+    try:
+        candidates = sorted({str(fid).strip() for fid in (file_ids or []) if fid})
+        if not candidates:
+            return
+        db = get_db()
+        protected_docs = await db[FILES].find(
+            {
+                "workspace_id": workspace_id,
+                "$or": [
+                    {"_id": {"$in": candidates}},
+                    {"output_ref": {"$in": candidates}},
+                    {"extracted_tables.output_ref": {"$in": candidates}},
+                ],
+            },
+            {"_id": 1, "output_ref": 1, "extracted_tables.output_ref": 1},
+        ).to_list(length=len(candidates) + 10)
+        protected_ids: set[str] = set()
+        for doc in protected_docs:
+            if doc.get("_id"):
+                protected_ids.add(doc["_id"])
+            if doc.get("output_ref"):
+                protected_ids.add(doc["output_ref"])
+            for tbl in doc.get("extracted_tables") or []:
+                if isinstance(tbl, dict) and tbl.get("output_ref"):
+                    protected_ids.add(tbl["output_ref"])
+
+        for fid in candidates:
+            if fid in protected_ids:
+                logger.warning(
+                    "cleanup_staged_artifacts: skipping protected catalog artifact %s in workspace %s",
+                    fid, workspace_id,
+                )
+                continue
+            try:
+                path = get_parquet_path(storage.root_dir, workspace_id, fid)
+            except InvalidArtifactIdError:
+                continue
+            if await asyncio.to_thread(storage.exists, path):
+                await asyncio.to_thread(storage.delete, path)
+                cleaned += 1
+        logger.info(
+            "cleanup_staged_artifacts: deleted %d/%d staged parquet artifact(s) in workspace %s",
+            cleaned, len(candidates), workspace_id,
+        )
+    finally:
+        log_job_finished(
+            logger, "cleanup_staged_artifacts", picked_up_at, workspace_id=workspace_id, cleaned=cleaned,
+        )
 
 
 async def update_chat_memory(
@@ -1047,6 +1102,7 @@ def _select_direct_route_files(catalog: FileCatalog, mentioned_file_ids: list, k
 
 
 def _tabular_findings_artifacts(findings) -> list[dict]:
+    """Extract durable artifacts (charts, dashboards) for cross-turn memory; omit ephemeral staging tables."""
     items: list[dict] = []
     seen: set[str] = set()
     for chart in getattr(findings, "charts", None) or []:
@@ -1060,16 +1116,6 @@ def _tabular_findings_artifacts(findings) -> list[dict]:
             if bid and bid not in seen:
                 seen.add(bid)
                 items.append({"id": bid, "kind": "dashboard", "title": bundle.get("title") or "Live dashboard"})
-    chart_locs = {c.get("location") for c in (getattr(findings, "charts", None) or []) if isinstance(c, dict)}
-    meta_map = getattr(findings, "artifact_metadata", None) or {}
-    for ref in getattr(findings, "artifact_refs", None) or []:
-        if ref in chart_locs or ref in seen:
-            continue
-        seen.add(ref)
-        meta = meta_map.get(ref) or {}
-        cols = meta.get("columns") or []
-        title = f"{meta.get('row_count', '?')} rows" + (f" ({', '.join(cols[:6])})" if cols else "")
-        items.append({"id": ref, "kind": "table", "title": title})
     return items
 
 
@@ -1793,13 +1839,28 @@ async def run_investigation(
         created_artifacts = _build_turn_artifacts(
             result, chart_ids, report_id, csv_file_ids, dashboard_ids,
         )
+        durable_artifact_ids = [a["id"] for a in created_artifacts if a.get("id")]
         _schedule_finalize(
             ctx, db, investigation_id, chat_id, user_id, query, result.final_answer,
-            result.files_used, result.artifact_refs, message.id, retry["retry_of"],
+            result.files_used, durable_artifact_ids, message.id, retry["retry_of"],
             agent=handling_agent, created_artifacts=created_artifacts,
             token_usage=token_usage,
         )
     finally:
+        staged_ids = table_service.staged_ids() if hasattr(table_service, "staged_ids") else []
+        if staged_ids:
+            try:
+                await ctx["redis"].enqueue_job(
+                    "cleanup_staged_artifacts",
+                    workspace_id=workspace_id,
+                    file_ids=staged_ids,
+                    requested_at=now_iso(),
+                )
+            except Exception:
+                logger.exception(
+                    "investigation %s: failed to enqueue cleanup_staged_artifacts for %d file(s)",
+                    investigation_id, len(staged_ids),
+                )
         log_job_finished(logger, "run_investigation", picked_up_at, investigation_id=investigation_id, chat_id=chat_id)
         try:
             monitoring_cm.__exit__(None, None, None)
