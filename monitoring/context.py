@@ -23,6 +23,63 @@ _current_trace_tags: contextvars.ContextVar[dict[str, Any]] = contextvars.Contex
 _current_span_seq: contextvars.ContextVar[int] = contextvars.ContextVar(
     "monitoring_current_span_seq", default=0
 )
+_resource_ledger: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "monitoring_resource_ledger", default=None
+)
+
+
+def _new_ledger() -> dict[str, Any]:
+    return {
+        "llm_bytes_in": 0,
+        "llm_bytes_out": 0,
+        "s3_bytes_in": 0,
+        "s3_bytes_out": 0,
+        "sandbox_peak_mb": 0.0,
+        "sandbox_mem_delta_mb": 0.0,
+        "sandbox_calls": 0,
+    }
+
+
+@contextmanager
+def resource_scope() -> Generator[dict[str, Any], None, None]:
+    """Track per-job/per-request I/O bytes and sandbox memory in ambient context."""
+    ledger = _new_ledger()
+    token = _resource_ledger.set(ledger)
+    try:
+        yield ledger
+    finally:
+        _resource_ledger.reset(token)
+
+
+def record_io_bytes(category: str, *, bytes_in: int = 0, bytes_out: int = 0) -> None:
+    ledger = _resource_ledger.get()
+    if ledger is None:
+        return
+    if category == "llm":
+        ledger["llm_bytes_in"] += max(0, int(bytes_in or 0))
+        ledger["llm_bytes_out"] += max(0, int(bytes_out or 0))
+    elif category == "s3":
+        ledger["s3_bytes_in"] += max(0, int(bytes_in or 0))
+        ledger["s3_bytes_out"] += max(0, int(bytes_out or 0))
+
+
+def record_sandbox_memory(
+    mem_peak_mb: Optional[float] = None,
+    mem_delta_mb: Optional[float] = None,
+) -> None:
+    ledger = _resource_ledger.get()
+    if ledger is None:
+        return
+    ledger["sandbox_calls"] += 1
+    if mem_peak_mb is not None:
+        ledger["sandbox_peak_mb"] = max(float(ledger["sandbox_peak_mb"]), float(mem_peak_mb))
+    if mem_delta_mb is not None:
+        ledger["sandbox_mem_delta_mb"] = max(float(ledger["sandbox_mem_delta_mb"]), float(mem_delta_mb))
+
+
+def get_resource_ledger() -> dict[str, Any]:
+    ledger = _resource_ledger.get()
+    return dict(ledger) if ledger is not None else _new_ledger()
 
 
 def get_next_call_order() -> int:

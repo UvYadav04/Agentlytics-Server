@@ -110,6 +110,56 @@ class MonitoringStore:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_step_type ON spans(step_type, start_time)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_status ON spans(status)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_spans_provider_model ON spans(provider, model, start_time)")
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS api_requests (
+                    request_id TEXT PRIMARY KEY,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    duration_ms REAL NOT NULL,
+                    bytes_in INTEGER DEFAULT 0,
+                    bytes_out INTEGER DEFAULT 0,
+                    rss_bytes INTEGER DEFAULT 0,
+                    rss_delta_bytes INTEGER DEFAULT 0,
+                    concurrent_requests INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_api_req_ts ON api_requests(timestamp)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_api_req_path_ts ON api_requests(path, timestamp)")
+
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    job_name TEXT NOT NULL,
+                    investigation_id TEXT,
+                    chat_id TEXT,
+                    status TEXT NOT NULL,
+                    route TEXT,
+                    queue_wait_ms REAL,
+                    request_to_worker_ms REAL,
+                    duration_ms REAL NOT NULL,
+                    rss_start_bytes INTEGER DEFAULT 0,
+                    rss_end_bytes INTEGER DEFAULT 0,
+                    rss_delta_bytes INTEGER DEFAULT 0,
+                    peak_rss_bytes INTEGER DEFAULT 0,
+                    sandbox_peak_mb REAL DEFAULT 0.0,
+                    sandbox_mem_delta_mb REAL DEFAULT 0.0,
+                    llm_bytes_in INTEGER DEFAULT 0,
+                    llm_bytes_out INTEGER DEFAULT 0,
+                    s3_bytes_in INTEGER DEFAULT 0,
+                    s3_bytes_out INTEGER DEFAULT 0,
+                    bytes_in INTEGER DEFAULT 0,
+                    bytes_out INTEGER DEFAULT 0,
+                    concurrent_jobs INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_jobs_ts ON worker_jobs(timestamp)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_jobs_name_ts ON worker_jobs(job_name, timestamp)")
+
                 conn.commit()
         except Exception:
             logger.exception("Failed to initialize monitoring storage at %s", self.db_path)
@@ -224,6 +274,56 @@ class MonitoringStore:
         try:
             with self._get_connection() as conn:
                 conn.execute(query, params)
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS api_requests (
+                    request_id TEXT PRIMARY KEY,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    duration_ms REAL NOT NULL,
+                    bytes_in INTEGER DEFAULT 0,
+                    bytes_out INTEGER DEFAULT 0,
+                    rss_bytes INTEGER DEFAULT 0,
+                    rss_delta_bytes INTEGER DEFAULT 0,
+                    concurrent_requests INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_api_req_ts ON api_requests(timestamp)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_api_req_path_ts ON api_requests(path, timestamp)")
+
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    job_name TEXT NOT NULL,
+                    investigation_id TEXT,
+                    chat_id TEXT,
+                    status TEXT NOT NULL,
+                    route TEXT,
+                    queue_wait_ms REAL,
+                    request_to_worker_ms REAL,
+                    duration_ms REAL NOT NULL,
+                    rss_start_bytes INTEGER DEFAULT 0,
+                    rss_end_bytes INTEGER DEFAULT 0,
+                    rss_delta_bytes INTEGER DEFAULT 0,
+                    peak_rss_bytes INTEGER DEFAULT 0,
+                    sandbox_peak_mb REAL DEFAULT 0.0,
+                    sandbox_mem_delta_mb REAL DEFAULT 0.0,
+                    llm_bytes_in INTEGER DEFAULT 0,
+                    llm_bytes_out INTEGER DEFAULT 0,
+                    s3_bytes_in INTEGER DEFAULT 0,
+                    s3_bytes_out INTEGER DEFAULT 0,
+                    bytes_in INTEGER DEFAULT 0,
+                    bytes_out INTEGER DEFAULT 0,
+                    concurrent_jobs INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_jobs_ts ON worker_jobs(timestamp)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_jobs_name_ts ON worker_jobs(job_name, timestamp)")
+
                 conn.commit()
         except Exception:
             logger.exception("Failed to save span %s for trace %s", span.span_id, span.trace_id)
@@ -813,6 +913,56 @@ class MonitoringStore:
                     """
                     cursor = conn.execute(query, chunk + chunk)
                     deleted_count += cursor.rowcount
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS api_requests (
+                    request_id TEXT PRIMARY KEY,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    duration_ms REAL NOT NULL,
+                    bytes_in INTEGER DEFAULT 0,
+                    bytes_out INTEGER DEFAULT 0,
+                    rss_bytes INTEGER DEFAULT 0,
+                    rss_delta_bytes INTEGER DEFAULT 0,
+                    concurrent_requests INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_api_req_ts ON api_requests(timestamp)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_api_req_path_ts ON api_requests(path, timestamp)")
+
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    job_name TEXT NOT NULL,
+                    investigation_id TEXT,
+                    chat_id TEXT,
+                    status TEXT NOT NULL,
+                    route TEXT,
+                    queue_wait_ms REAL,
+                    request_to_worker_ms REAL,
+                    duration_ms REAL NOT NULL,
+                    rss_start_bytes INTEGER DEFAULT 0,
+                    rss_end_bytes INTEGER DEFAULT 0,
+                    rss_delta_bytes INTEGER DEFAULT 0,
+                    peak_rss_bytes INTEGER DEFAULT 0,
+                    sandbox_peak_mb REAL DEFAULT 0.0,
+                    sandbox_mem_delta_mb REAL DEFAULT 0.0,
+                    llm_bytes_in INTEGER DEFAULT 0,
+                    llm_bytes_out INTEGER DEFAULT 0,
+                    s3_bytes_in INTEGER DEFAULT 0,
+                    s3_bytes_out INTEGER DEFAULT 0,
+                    bytes_in INTEGER DEFAULT 0,
+                    bytes_out INTEGER DEFAULT 0,
+                    concurrent_jobs INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_jobs_ts ON worker_jobs(timestamp)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_worker_jobs_name_ts ON worker_jobs(job_name, timestamp)")
+
                 conn.commit()
 
             # Clean up any exported investigation files
@@ -862,6 +1012,277 @@ class MonitoringStore:
                 d[key.replace("_json", "")] = None
             d.pop(key, None)
         return d
+
+    def save_api_request(self, record: dict[str, Any]) -> None:
+        """Persist HTTP API request bandwidth, latency, concurrency, and RAM snapshot."""
+        query = """
+        INSERT OR REPLACE INTO api_requests (
+            request_id, method, path, status_code, duration_ms,
+            bytes_in, bytes_out, rss_bytes, rss_delta_bytes,
+            concurrent_requests, created_at, timestamp
+        ) VALUES (
+            :request_id, :method, :path, :status_code, :duration_ms,
+            :bytes_in, :bytes_out, :rss_bytes, :rss_delta_bytes,
+            :concurrent_requests, :created_at, :timestamp
+        )
+        """
+        try:
+            with self._get_connection() as conn:
+                conn.execute(query, record)
+                conn.commit()
+        except Exception:
+            logger.exception("Failed to save api_request metric %s", record.get("request_id"))
+
+    def save_worker_job(self, record: dict[str, Any]) -> None:
+        """Persist worker job queue wait, execution duration, memory, and I/O bandwidth."""
+        query = """
+        INSERT OR REPLACE INTO worker_jobs (
+            job_id, job_name, investigation_id, chat_id, status, route,
+            queue_wait_ms, request_to_worker_ms, duration_ms,
+            rss_start_bytes, rss_end_bytes, rss_delta_bytes, peak_rss_bytes,
+            sandbox_peak_mb, sandbox_mem_delta_mb,
+            llm_bytes_in, llm_bytes_out, s3_bytes_in, s3_bytes_out,
+            bytes_in, bytes_out, concurrent_jobs, created_at, timestamp
+        ) VALUES (
+            :job_id, :job_name, :investigation_id, :chat_id, :status, :route,
+            :queue_wait_ms, :request_to_worker_ms, :duration_ms,
+            :rss_start_bytes, :rss_end_bytes, :rss_delta_bytes, :peak_rss_bytes,
+            :sandbox_peak_mb, :sandbox_mem_delta_mb,
+            :llm_bytes_in, :llm_bytes_out, :s3_bytes_in, :s3_bytes_out,
+            :bytes_in, :bytes_out, :concurrent_jobs, :created_at, :timestamp
+        )
+        """
+        try:
+            with self._get_connection() as conn:
+                conn.execute(query, record)
+                conn.commit()
+        except Exception:
+            logger.exception("Failed to save worker_job metric %s", record.get("job_id"))
+
+    @staticmethod
+    def _summary_stats(values: list[float], *, digits: int = 2) -> dict[str, float]:
+        if not values:
+            return {"avg": 0.0, "p50": 0.0, "p95": 0.0, "max": 0.0}
+        ordered = sorted(values)
+        n = len(ordered)
+        return {
+            "avg": round(sum(ordered) / n, digits),
+            "p50": round(ordered[int(n * 0.50)], digits),
+            "p95": round(ordered[min(n - 1, int(n * 0.95))], digits),
+            "max": round(ordered[-1], digits),
+        }
+
+    def get_capacity_metrics(
+        self,
+        since_hours: int = 24,
+        worker_max_jobs: int = 4,
+        sandbox_max_pool: int = 8,
+    ) -> dict[str, Any]:
+        """Aggregate API bandwidth, worker queue wait, memory footprints, and capacity estimates."""
+        from monitoring.resources import runtime_memory_snapshot
+
+        cutoff = time.time() - (since_hours * 3600)
+        window_seconds = max(1.0, float(since_hours) * 3600.0)
+        mem_now = runtime_memory_snapshot()
+
+        api_rows: list[sqlite3.Row] = []
+        worker_rows: list[sqlite3.Row] = []
+        try:
+            with self._get_connection() as conn:
+                api_rows = conn.execute(
+                    "SELECT * FROM api_requests WHERE timestamp >= ? ORDER BY timestamp DESC",
+                    (cutoff,),
+                ).fetchall()
+                worker_rows = conn.execute(
+                    "SELECT * FROM worker_jobs WHERE timestamp >= ? ORDER BY timestamp DESC",
+                    (cutoff,),
+                ).fetchall()
+        except Exception:
+            logger.exception("Failed to aggregate capacity metrics")
+
+        # --- API Server aggregation ---
+        api_durs = [float(r["duration_ms"] or 0.0) for r in api_rows]
+        api_bytes_in = [int(r["bytes_in"] or 0) for r in api_rows]
+        api_bytes_out = [int(r["bytes_out"] or 0) for r in api_rows]
+        api_rss_mb = [float(r["rss_bytes"] or 0) / (1024 * 1024) for r in api_rows if r["rss_bytes"]]
+        api_rss_delta_mb = [float(r["rss_delta_bytes"] or 0) / (1024 * 1024) for r in api_rows]
+        api_conc = [int(r["concurrent_requests"] or 1) for r in api_rows]
+
+        ep_buckets: dict[str, dict[str, Any]] = {}
+        for r in api_rows:
+            key = f"{r['method']} {r['path']}"
+            b = ep_buckets.setdefault(key, {
+                "method": r["method"],
+                "path": r["path"],
+                "count": 0,
+                "errors": 0,
+                "durations": [],
+                "bytes_in": 0,
+                "bytes_out": 0,
+            })
+            b["count"] += 1
+            if int(r["status_code"] or 0) >= 500:
+                b["errors"] += 1
+            b["durations"].append(float(r["duration_ms"] or 0.0))
+            b["bytes_in"] += int(r["bytes_in"] or 0)
+            b["bytes_out"] += int(r["bytes_out"] or 0)
+
+        top_endpoints = []
+        for b in sorted(ep_buckets.values(), key=lambda x: x["count"], reverse=True)[:15]:
+            cnt = b["count"]
+            dur_s = self._summary_stats(b["durations"])
+            top_endpoints.append({
+                "method": b["method"],
+                "path": b["path"],
+                "count": cnt,
+                "error_count": b["errors"],
+                "avg_ms": dur_s["avg"],
+                "p95_ms": dur_s["p95"],
+                "avg_kb_in": round((b["bytes_in"] / cnt) / 1024, 2) if cnt else 0.0,
+                "avg_kb_out": round((b["bytes_out"] / cnt) / 1024, 2) if cnt else 0.0,
+            })
+
+        total_api = len(api_rows)
+        api_dur_stats = self._summary_stats(api_durs)
+        api_in_stats = self._summary_stats([b / 1024 for b in api_bytes_in])
+        api_out_stats = self._summary_stats([b / 1024 for b in api_bytes_out])
+        api_rss_stats = self._summary_stats(api_rss_mb)
+        api_delta_stats = self._summary_stats(api_rss_delta_mb)
+
+        # Effective span from first to last observed request (for real RPS under burst tests)
+        if len(api_rows) >= 2:
+            api_span_s = max(1.0, float(api_rows[0]["timestamp"]) - float(api_rows[-1]["timestamp"]))
+        else:
+            api_span_s = window_seconds
+
+        # --- Worker Service aggregation ---
+        w_durs = [float(r["duration_ms"] or 0.0) for r in worker_rows]
+        w_qwait = [float(r["queue_wait_ms"]) for r in worker_rows if r["queue_wait_ms"] is not None]
+        w_req_to_w = [float(r["request_to_worker_ms"]) for r in worker_rows if r["request_to_worker_ms"] is not None]
+        w_rss_mb = [float(r["rss_end_bytes"] or 0) / (1024 * 1024) for r in worker_rows if r["rss_end_bytes"]]
+        w_rss_delta_mb = [float(r["rss_delta_bytes"] or 0) / (1024 * 1024) for r in worker_rows]
+        w_sandbox_peak = [float(r["sandbox_peak_mb"] or 0.0) for r in worker_rows if float(r["sandbox_peak_mb"] or 0.0) > 0]
+        w_kb_total = [(int(r["bytes_in"] or 0) + int(r["bytes_out"] or 0)) / 1024 for r in worker_rows]
+        w_conc = [int(r["concurrent_jobs"] or 1) for r in worker_rows]
+
+        job_buckets: dict[str, dict[str, Any]] = {}
+        for r in worker_rows:
+            jname = r["job_name"]
+            jb = job_buckets.setdefault(jname, {
+                "job_name": jname,
+                "count": 0,
+                "errors": 0,
+                "durations": [],
+                "queue_waits": [],
+                "rss_deltas": [],
+                "sandbox_peaks": [],
+                "bytes_in": 0,
+                "bytes_out": 0,
+            })
+            jb["count"] += 1
+            if str(r["status"]).startswith("failed") or str(r["status"]) == "error":
+                jb["errors"] += 1
+            jb["durations"].append(float(r["duration_ms"] or 0.0))
+            if r["queue_wait_ms"] is not None:
+                jb["queue_waits"].append(float(r["queue_wait_ms"]))
+            jb["rss_deltas"].append(float(r["rss_delta_bytes"] or 0) / (1024 * 1024))
+            if float(r["sandbox_peak_mb"] or 0.0) > 0:
+                jb["sandbox_peaks"].append(float(r["sandbox_peak_mb"]))
+            jb["bytes_in"] += int(r["bytes_in"] or 0)
+            jb["bytes_out"] += int(r["bytes_out"] or 0)
+
+        by_job_name = []
+        for jb in sorted(job_buckets.values(), key=lambda x: x["count"], reverse=True):
+            cnt = jb["count"]
+            jd = self._summary_stats(jb["durations"])
+            jq = self._summary_stats(jb["queue_waits"])
+            jr = self._summary_stats(jb["rss_deltas"])
+            js = self._summary_stats(jb["sandbox_peaks"])
+            by_job_name.append({
+                "job_name": jb["job_name"],
+                "count": cnt,
+                "error_count": jb["errors"],
+                "duration_ms": jd,
+                "queue_wait_ms": jq,
+                "avg_rss_delta_mb": jr["avg"],
+                "max_rss_delta_mb": jr["max"],
+                "max_sandbox_peak_mb": js["max"],
+                "avg_kb_in": round((jb["bytes_in"] / cnt) / 1024, 2) if cnt else 0.0,
+                "avg_kb_out": round((jb["bytes_out"] / cnt) / 1024, 2) if cnt else 0.0,
+            })
+
+        total_jobs = len(worker_rows)
+        w_dur_stats = self._summary_stats(w_durs)
+        w_qwait_stats = self._summary_stats(w_qwait)
+        w_req_stats = self._summary_stats(w_req_to_w)
+        w_rss_stats = self._summary_stats(w_rss_mb)
+        w_delta_stats = self._summary_stats(w_rss_delta_mb)
+        w_sb_stats = self._summary_stats(w_sandbox_peak)
+        w_bw_stats = self._summary_stats(w_kb_total)
+
+        inv_durs = [float(r["duration_ms"] or 0.0) for r in worker_rows if r["job_name"] == "run_investigation" and float(r["duration_ms"] or 0.0) > 0]
+        inv_avg_ms = (sum(inv_durs) / len(inv_durs)) if inv_durs else (w_dur_stats["avg"] if w_dur_stats["avg"] > 0 else 0.0)
+
+        # Memory headroom estimate for concurrent jobs
+        mem_budget_mb = mem_now["cgroup_limit_mb"] or mem_now["host_available_mb"] or mem_now["host_total_mb"]
+        per_job_mem_mb = max(0.0, w_delta_stats["p95"]) + max(0.0, w_sb_stats["p95"])
+        if mem_budget_mb and per_job_mem_mb > 1.0:
+            base_ram_mb = mem_now["cgroup_current_mb"] or mem_now["process_rss_mb"] or 0.0
+            usable_mb = max(0.0, float(mem_budget_mb) - float(base_ram_mb))
+            est_max_concurrent_jobs_by_ram = max(1, int(usable_mb // per_job_mem_mb)) if usable_mb >= per_job_mem_mb else 1
+        else:
+            est_max_concurrent_jobs_by_ram = None
+
+        est_investigations_per_min = (
+            round((60_000.0 / inv_avg_ms) * max(1, worker_max_jobs), 2)
+            if inv_avg_ms > 0
+            else None
+        )
+        # Single async worker capacity based on observed p95 HTTP latency & active concurrency
+        api_est_max_rps = (
+            round((1000.0 / max(1.0, api_dur_stats["p95"])) * max(1, max(api_conc) if api_conc else 1), 2)
+            if total_api > 0
+            else None
+        )
+
+        return {
+            "since_hours": since_hours,
+            "system": mem_now,
+            "api_server": {
+                "total_requests": total_api,
+                "observed_rps": round(total_api / api_span_s, 3) if total_api else 0.0,
+                "peak_concurrent_requests": max(api_conc) if api_conc else 0,
+                "latency_ms": api_dur_stats,
+                "total_bytes_in": sum(api_bytes_in),
+                "total_bytes_out": sum(api_bytes_out),
+                "kb_in_per_request": api_in_stats,
+                "kb_out_per_request": api_out_stats,
+                "rss_mb": api_rss_stats,
+                "rss_delta_mb": api_delta_stats,
+                "estimated_max_rps_at_observed_p95": api_est_max_rps,
+                "top_endpoints": top_endpoints,
+            },
+            "worker_service": {
+                "total_jobs": total_jobs,
+                "configured_max_jobs": worker_max_jobs,
+                "sandbox_max_pool": sandbox_max_pool,
+                "peak_concurrent_jobs": max(w_conc) if w_conc else 0,
+                "queue_wait_ms": w_qwait_stats,
+                "request_to_worker_ms": w_req_stats,
+                "duration_ms": w_dur_stats,
+                "rss_mb": w_rss_stats,
+                "rss_delta_mb": w_delta_stats,
+                "sandbox_peak_mb": w_sb_stats,
+                "total_llm_bytes_in": sum(int(r["llm_bytes_in"] or 0) for r in worker_rows),
+                "total_llm_bytes_out": sum(int(r["llm_bytes_out"] or 0) for r in worker_rows),
+                "total_s3_bytes_in": sum(int(r["s3_bytes_in"] or 0) for r in worker_rows),
+                "total_s3_bytes_out": sum(int(r["s3_bytes_out"] or 0) for r in worker_rows),
+                "total_kb_per_job": w_bw_stats,
+                "estimated_investigations_per_min": est_investigations_per_min,
+                "estimated_max_concurrent_jobs_by_ram": est_max_concurrent_jobs_by_ram,
+                "by_job_name": by_job_name,
+            },
+        }
 
 
 _global_store: Optional[MonitoringStore] = None
