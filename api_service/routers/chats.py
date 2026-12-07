@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from api_service.deps import get_current_user, get_owned_chat, get_owned_investigation, get_owned_workspace
 from shared import usage
+from shared.config import get_settings
 from shared.db import get_db
 from shared.models.chart import COLLECTION as CHARTS
 from shared.models.chart import Chart
@@ -17,6 +18,7 @@ from shared.models.chat import DEFAULT_TITLE as DEFAULT_CHAT_TITLE
 from shared.models.chat import Chat
 from shared.models.database_connection import COLLECTION as DATABASE_CONNECTIONS
 from shared.models.file import COLLECTION as FILES
+from shared.models.file import File
 from shared.models.investigation import COLLECTION as INVESTIGATIONS
 from shared.models.investigation import Investigation
 from shared.models.message import COLLECTION as MESSAGES
@@ -322,6 +324,109 @@ async def list_messages(chat_id: str, user: User = Depends(get_current_user)):
     return [_message_out(m, feedback_by_message.get(m.id)) for m in messages]
 
 
+class ExampleChatFileOut(BaseModel):
+    id: str
+    filename: str
+    file_type: str
+
+
+class ExampleChatChartOut(BaseModel):
+    id: str
+    title: str
+    url: str
+
+
+class ExampleChatReportOut(BaseModel):
+    id: str
+    title: str
+    format: str
+    url: str | None = None
+
+
+class ExampleChatOut(BaseModel):
+    title: str
+    description: str | None = None
+    messages: list[MessageOut]
+    charts: list[ExampleChatChartOut] = []
+    reports: list[ExampleChatReportOut] = []
+    files: list[ExampleChatFileOut] = []
+
+
+async def _fetch_ordered(db, collection_name: str, ids: list[str], model_cls):
+    unique_ids = list(dict.fromkeys(i for i in ids if i))
+    if not unique_ids:
+        return []
+    docs = await db[collection_name].find({"_id": {"$in": unique_ids}}).to_list(length=len(unique_ids))
+    by_id = {d["_id"]: model_cls.from_mongo(d) for d in docs}
+    return [obj for item_id in unique_ids if (obj := by_id.get(item_id)) is not None]
+
+
+@router.get("/get-example-chat", response_model=ExampleChatOut)
+async def get_example_chat():
+    """Return the configured public showcase chat without requiring authentication."""
+    settings = get_settings()
+    chat_id = (settings.get("SHOWCASE_CHAT_ID") or "").strip()
+    if not chat_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Showcase chat not configured")
+
+    db = get_db()
+    chat_doc = await db[CHATS].find_one({"_id": chat_id})
+    chat = Chat.from_mongo(chat_doc)
+    if chat is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Showcase chat not found")
+
+    cursor = db[MESSAGES].find({"chat_id": chat.id, "superseded_by": None}).sort("created_at", 1)
+    docs = await cursor.to_list(length=2000)
+    messages = [Message.from_mongo(d) for d in docs]
+
+    chart_ids: list[str] = []
+    report_ids: list[str] = []
+    file_ids: list[str] = []
+    for m in messages:
+        chart_ids.extend(m.chart_ids)
+        if m.report_id:
+            report_ids.append(m.report_id)
+        report_ids.extend(m.csv_file_ids)
+        file_ids.extend(m.files_used)
+
+    charts, reports, files = await asyncio.gather(
+        _fetch_ordered(db, CHARTS, chart_ids, Chart),
+        _fetch_ordered(db, REPORTS, report_ids, Report),
+        _fetch_ordered(db, FILES, file_ids, File),
+    )
+
+    charts_out = [
+        ExampleChatChartOut(id=c.id, title=c.title, url=presign_get(c.storage_key))
+        for c in charts
+        if c.storage_key
+    ]
+    reports_out = [
+        ExampleChatReportOut(
+            id=r.id,
+            title=r.title,
+            format=r.format,
+            url=presign_get(r.storage_key) if r.storage_key and r.status == "ready" else None,
+        )
+        for r in reports
+    ]
+    files_out = [
+        ExampleChatFileOut(id=f.id, filename=f.filename, file_type=f.file_type)
+        for f in files
+    ]
+
+    title = (settings.get("SHOWCASE_TITLE") or "").strip() or chat.title
+    description = (settings.get("SHOWCASE_DESCRIPTION") or "").strip() or None
+
+    return ExampleChatOut(
+        title=title,
+        description=description,
+        messages=[_message_out(m) for m in messages],
+        charts=charts_out,
+        reports=reports_out,
+        files=files_out,
+    )
+
+
 class ChatExportChartOut(BaseModel):
     id: str
     title: str
@@ -374,27 +479,20 @@ async def export_chat_summary(chat_id: str, user: User = Depends(get_current_use
 
     summary = generate_chat_summary(turns)
 
-    charts_out: list[ChatExportChartOut] = []
-    if chart_ids:
-        chart_docs = await db[CHARTS].find({"_id": {"$in": chart_ids}}).to_list(length=len(chart_ids))
-        charts_by_id = {d["_id"]: Chart.from_mongo(d) for d in chart_docs}
-        for chart_id in chart_ids:
-            chart = charts_by_id.get(chart_id)
-            if chart is None:
-                continue
-            charts_out.append(
-                ChatExportChartOut(id=chart.id, title=chart.title, url=presign_get(chart.storage_key))
-            )
-
-    csv_out: list[ChatExportCSVOut] = []
-    if csv_file_ids:
-        report_docs = await db[REPORTS].find({"_id": {"$in": csv_file_ids}}).to_list(length=len(csv_file_ids))
-        reports_by_id = {d["_id"]: Report.from_mongo(d) for d in report_docs}
-        for csv_id in csv_file_ids:
-            report = reports_by_id.get(csv_id)
-            if report is None or not report.storage_key:
-                continue
-            csv_out.append(ChatExportCSVOut(id=report.id, title=report.title, url=presign_get(report.storage_key)))
+    charts, reports = await asyncio.gather(
+        _fetch_ordered(db, CHARTS, chart_ids, Chart),
+        _fetch_ordered(db, REPORTS, csv_file_ids, Report),
+    )
+    charts_out = [
+        ChatExportChartOut(id=chart.id, title=chart.title, url=presign_get(chart.storage_key))
+        for chart in charts
+        if chart.storage_key
+    ]
+    csv_out = [
+        ChatExportCSVOut(id=report.id, title=report.title, url=presign_get(report.storage_key))
+        for report in reports
+        if report.storage_key
+    ]
 
     logger.info(
         "export_chat_summary: chat=%s turns=%d charts=%d csv_files=%d",
