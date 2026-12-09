@@ -97,6 +97,15 @@ def presign_get(
     return get_s3_client().generate_presigned_url("get_object", Params=params, ExpiresIn=expires_in)
 
 
+def copy_object(source_key: str, dest_key: str) -> None:
+    bucket = get_bucket_name()
+    get_s3_client().copy_object(
+        Bucket=bucket,
+        CopySource={"Bucket": bucket, "Key": source_key},
+        Key=dest_key,
+    )
+
+
 def delete_object(key: str) -> None:
     get_s3_client().delete_object(Bucket=get_bucket_name(), Key=key)
 

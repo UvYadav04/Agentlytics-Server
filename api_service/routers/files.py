@@ -25,10 +25,12 @@ from shared.models.base import utcnow
 from shared.models.file import COLLECTION as FILES
 from shared.models.file import File
 from shared.models.user import User
+from shared.models.workspace import COLLECTION as WORKSPACES
 from shared.redis_client import get_arq_pool
 from shared.storage import (
     build_google_sheet_key,
     build_upload_key,
+    copy_object,
     delete_object,
     get_bucket_name,
     get_s3_client,
@@ -71,6 +73,14 @@ class ConnectGoogleSheetRequest(BaseModel):
     filename: str | None = None
 
 
+class ImportableFileOut(FileOut):
+    workspace_name: str
+
+
+class ImportFilesRequest(BaseModel):
+    file_ids: list[str]
+
+
 class PresignRequest(BaseModel):
     filename: str
     content_type: str = "application/octet-stream"
@@ -111,6 +121,7 @@ class DownloadResponse(BaseModel):
 TABULAR_TYPES = {"csv", "xlsx"}
 DOCUMENT_TYPES = {"pdf", "txt"}
 MAX_FILENAME_LENGTH = 200
+MAX_IMPORT_FILES_BATCH = 50
 
 
 def _replacement_allowed(current_type: str, new_type: str) -> bool:
@@ -625,6 +636,115 @@ async def refresh_google_sheet_file(file_id: str, user: User = Depends(get_curre
             headers={"Retry-After": str(exc.retry_after)},
         ) from exc
     return _out(file)
+
+
+@router.get("/workspaces/{workspace_id}/files/importable", response_model=list[ImportableFileOut])
+async def list_importable_files(workspace_id: str, user: User = Depends(get_current_user)):
+    await get_owned_workspace(workspace_id, user)
+    db = get_db()
+    other_workspaces = await (
+        db[WORKSPACES]
+        .find({"user_id": user.id, "_id": {"$ne": workspace_id}}, {"_id": 1, "name": 1})
+        .sort("created_at", 1)
+        .to_list(length=200)
+    )
+    workspace_names = {doc["_id"]: doc.get("name") or "Workspace" for doc in other_workspaces}
+    if not workspace_names:
+        return []
+
+    docs = await (
+        db[FILES]
+        .find({"workspace_id": {"$in": list(workspace_names.keys())}, "status": "ready"})
+        .sort("uploaded_at", -1)
+        .to_list(length=1000)
+    )
+    items: list[ImportableFileOut] = []
+    for doc in docs:
+        f = File.from_mongo(doc)
+        items.append(
+            ImportableFileOut(
+                **_out(f).model_dump(),
+                workspace_name=workspace_names.get(f.workspace_id, "Workspace"),
+            )
+        )
+    return items
+
+
+@router.post("/workspaces/{workspace_id}/files/import", response_model=list[FileOut])
+async def import_workspace_files(
+    workspace_id: str, body: ImportFilesRequest, user: User = Depends(get_current_user)
+):
+    await get_owned_workspace(workspace_id, user)
+    unique_ids = list(dict.fromkeys(fid.strip() for fid in body.file_ids if fid and fid.strip()))
+    if not unique_ids:
+        raise HTTPException(status_code=400, detail="Select at least one file or spreadsheet to import.")
+    if len(unique_ids) > MAX_IMPORT_FILES_BATCH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"You can import at most {MAX_IMPORT_FILES_BATCH} files at a time.",
+        )
+
+    sources: list[File] = []
+    for src_id in unique_ids:
+        src = await get_owned_file(src_id, user)
+        if src.workspace_id == workspace_id:
+            raise HTTPException(status_code=400, detail=f"'{src.filename}' is already in this workspace.")
+        if src.status != "ready" or not src.storage_key:
+            raise HTTPException(
+                status_code=409,
+                detail=f"'{src.filename}' is not ready to import (status: {src.status}).",
+            )
+        sources.append(src)
+
+    db = get_db()
+    pool = await get_arq_pool()
+    created: list[File] = []
+    copied_keys: list[str] = []
+
+    try:
+        for src in sources:
+            file_id = new_file_id()
+            if is_google_sheet_file(src):
+                version_tag = (src.source_hash or file_id)[:12]
+                storage_key = build_google_sheet_key(workspace_id, file_id, src.filename, version_tag)
+            else:
+                storage_key = build_upload_key(workspace_id, file_id, src.filename)
+
+            await asyncio.to_thread(copy_object, src.storage_key, storage_key)
+            copied_keys.append(storage_key)
+
+            new_file = File(
+                id=file_id,
+                workspace_id=workspace_id,
+                filename=src.filename,
+                file_type=src.file_type,
+                storage_key=storage_key,
+                size_bytes=src.size_bytes,
+                status="processing",
+                source_url=src.source_url,
+                source_type=src.source_type or "upload",
+                source_hash=src.source_hash,
+                last_synced_at=src.last_synced_at,
+                sync_status="idle" if is_google_sheet_file(src) else None,
+                sync_error=None,
+            )
+            await db[FILES].insert_one(new_file.to_mongo())
+            await pool.enqueue_job("run_ingestion", file_id=new_file.id, requested_at=now_iso())
+            created.append(new_file)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("import_workspace_files failed for workspace %s", workspace_id)
+        for key in copied_keys:
+            if all(f.storage_key != key for f in created):
+                try:
+                    delete_object(key)
+                except Exception:
+                    pass
+        raise HTTPException(status_code=502, detail=f"Failed to import file from storage: {exc}") from exc
+
+    await invalidate_file_catalog(workspace_id)
+    return [_out(f) for f in created]
 
 
 @router.get("/workspaces/{workspace_id}/files", response_model=list[FileOut])

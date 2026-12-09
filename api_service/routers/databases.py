@@ -1,3 +1,4 @@
+import copy
 import logging
 from datetime import datetime
 from typing import Optional
@@ -17,6 +18,7 @@ from shared.models.database_connection import (
     DatabaseConnection, DatabaseType, RememberOption, as_aware, expiry_for,
 )
 from shared.models.user import User
+from shared.models.workspace import COLLECTION as WORKSPACES
 from shared.redis_client import get_redis
 from shared.secret_box import SecretBoxError, decrypt_secret, encrypt_secret
 from shared.workspace_cache import invalidate_db_summaries
@@ -84,6 +86,14 @@ class DatabaseConnectionOut(BaseModel):
 
 class DatabaseConnectionDetail(DatabaseConnectionOut):
     db_schema: dict = Field(serialization_alias="schema")
+
+
+class ImportableDatabaseOut(DatabaseConnectionOut):
+    workspace_name: str
+
+
+class ImportDatabasesRequest(BaseModel):
+    connection_ids: list[str]
 
 
 def _iso(value: Optional[datetime]) -> Optional[str]:
@@ -208,6 +218,104 @@ async def test_connection(workspace_id: str, body: ConnectionTestRequest, user: 
         database=result.database, server_version=result.server_version,
         db_schema=result.schema_document(), warnings=result.warnings,
     )
+
+
+@router.get("/workspaces/{workspace_id}/databases/importable", response_model=list[ImportableDatabaseOut])
+async def list_importable_connections(workspace_id: str, user: User = Depends(get_current_user)):
+    await get_owned_workspace(workspace_id, user)
+    db = get_db()
+    other_workspaces = await (
+        db[WORKSPACES]
+        .find({"user_id": user.id, "_id": {"$ne": workspace_id}}, {"_id": 1, "name": 1})
+        .sort("created_at", 1)
+        .to_list(length=200)
+    )
+    workspace_names = {doc["_id"]: doc.get("name") or "Workspace" for doc in other_workspaces}
+    if not workspace_names:
+        return []
+
+    docs = await db[DATABASE_CONNECTIONS].find(
+        {"workspace_id": {"$in": list(workspace_names.keys())}},
+        {"db_schema.objects.fields": 0, "db_schema.objects.foreign_keys": 0},
+    ).sort("created_at", -1).to_list(length=MAX_CONNECTIONS_PER_WORKSPACE * 20)
+
+    items: list[ImportableDatabaseOut] = []
+    for doc in docs:
+        connection = await _expire_if_needed(DatabaseConnection.from_mongo(doc))
+        items.append(
+            ImportableDatabaseOut(
+                **_out_fields(connection),
+                workspace_name=workspace_names.get(connection.workspace_id, "Workspace"),
+            )
+        )
+    return items
+
+
+@router.post(
+    "/workspaces/{workspace_id}/databases/import",
+    response_model=list[DatabaseConnectionOut],
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_connections(
+    workspace_id: str, body: ImportDatabasesRequest, user: User = Depends(get_current_user)
+):
+    await get_owned_workspace(workspace_id, user)
+    unique_ids = list(dict.fromkeys(cid.strip() for cid in body.connection_ids if cid and cid.strip()))
+    if not unique_ids:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Select at least one database connection to import.")
+
+    db = get_db()
+    existing = await db[DATABASE_CONNECTIONS].count_documents({"workspace_id": workspace_id})
+    if existing + len(unique_ids) > MAX_CONNECTIONS_PER_WORKSPACE:
+        remaining = max(0, MAX_CONNECTIONS_PER_WORKSPACE - existing)
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"A workspace can have at most {MAX_CONNECTIONS_PER_WORKSPACE} database connections ({remaining} slot(s) remaining).",
+        )
+
+    sources: list[DatabaseConnection] = []
+    for src_id in unique_ids:
+        src = await get_owned_connection(src_id, user)
+        if src.workspace_id == workspace_id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"'{src.name}' is already in this workspace.")
+        if src.is_expired() or src.encrypted_connection_string is None:
+            raise HTTPException(
+                status.HTTP_410_GONE,
+                f"Credentials for '{src.name}' have expired. Reconnect it before importing.",
+            )
+        sources.append(src)
+
+    now = utcnow()
+    created: list[DatabaseConnection] = []
+    for src in sources:
+        cloned = DatabaseConnection(
+            workspace_id=workspace_id,
+            created_by=user.id,
+            name=src.name,
+            db_type=src.db_type,
+            encrypted_connection_string=src.encrypted_connection_string,
+            display_uri=src.display_uri,
+            host=src.host,
+            database=src.database,
+            remember=src.remember,
+            expires_at=src.expires_at,
+            status=src.status,
+            db_schema=copy.deepcopy(src.db_schema),
+            schema_refreshed_at=src.schema_refreshed_at,
+            last_tested_at=src.last_tested_at,
+            last_error=src.last_error,
+            warnings=list(src.warnings),
+            created_at=now,
+            updated_at=now,
+        )
+        await db[DATABASE_CONNECTIONS].insert_one(cloned.to_mongo())
+        created.append(cloned)
+
+    await invalidate_db_summaries(workspace_id)
+    logger.info(
+        "imported %d database connection(s) into workspace=%s", len(created), workspace_id,
+    )
+    return [_out(c) for c in created]
 
 
 @router.get("/workspaces/{workspace_id}/databases", response_model=list[DatabaseConnectionOut])
